@@ -1,11 +1,10 @@
 """Camera sensor physical imaging simulation: pixel sampling, photon shot/readout noise, ADC saturation & measurement bias."""
 
 from __future__ import annotations
-
 import math
 from typing import Any
 import numpy as np
-
+from scipy.special import erf
 from optilab.cad.constraints import OpticalBenchAssembly
 from optilab.sim.tolerance import _trace_perturbed_trial, normalize_error_spec
 
@@ -68,11 +67,11 @@ def simulate_camera_capture(
     read_noise_e = max(0.0, cam_params["read_noise_e"])
     exposure_gain = max(0.01, cam_params["exposure_gain"])
 
-    # Determine physical ROI window on sensor: cover spot (+/- 3.5*w) + bias, quantized to integer sensor pixels
+    # Determine physical ROI window on sensor: cover spot (+/- 4*w) + bias, allowing native 1:1 pixel stride for tight foci
     n_px = max(32, min(128, int(grid_size)))
     desired_half_fov_mm = min(
         ap_r_mm,
-        max(0.25, 3.6 * max(wx, wy) + max(abs(cx), abs(cy))),
+        max(12.0 * eff_pitch_mm, 4.0 * max(wx, wy) + max(abs(cx), abs(cy))),
     )
     px_per_pixel_step = max(1, int(math.ceil((2.0 * desired_half_fov_mm) / (n_px * eff_pitch_mm))))
     sample_pitch_mm = eff_pitch_mm * px_per_pixel_step
@@ -81,28 +80,28 @@ def simulate_camera_capture(
     coords = (np.arange(n_px, dtype=np.float64) - 0.5 * (n_px - 1)) * sample_pitch_mm
     X, Y = np.meshgrid(coords, coords, indexing="xy")
 
-    # Pixel footprint integration approx (2x2 sub-pixel quadrature per pixel)
-    sub_offsets = (-0.25 * eff_pitch_mm, 0.25 * eff_pitch_mm)
-    I_rel = np.zeros((n_px, n_px), dtype=np.float64)
-    for ox in sub_offsets:
-        for oy in sub_offsets:
-            Xs = X + ox
-            Ys = Y + oy
-            I_sub = np.exp(-2.0 * (((Xs - cx) / wx) ** 2 + ((Ys - cy) / wy) ** 2))
-            I_rel += 0.25 * I_sub
+    # Exact analytical pixel footprint integration of 2D separable Gaussian via erf
+    # For pixel width p_eff, average intensity over [x - p/2, x + p/2]
+    half_p = 0.5 * eff_pitch_mm
+    sqrt2 = math.sqrt(2.0)
+    inv_x_norm = 0.5 * wx * math.sqrt(math.pi / 2.0) / eff_pitch_mm
+    inv_y_norm = 0.5 * wy * math.sqrt(math.pi / 2.0) / eff_pitch_mm
+    ix_1d = inv_x_norm * (
+        erf(sqrt2 * (coords + half_p - cx) / wx) - erf(sqrt2 * (coords - half_p - cx) / wx)
+    )
+    iy_1d = inv_y_norm * (
+        erf(sqrt2 * (coords + half_p - cy) / wy) - erf(sqrt2 * (coords - half_p - cy) / wy)
+    )
+    I_rel = np.outer(iy_1d, ix_1d)
 
     # Aperture boundary mask
     in_ap = (np.abs(X) <= ap_r_mm) & (np.abs(Y) <= ap_r_mm)
     I_rel = I_rel * in_ap.astype(np.float64)
 
-    # Physical intensity scale: reference collimated 0.5mm beam at gain=1 fills ~75% of full well.
-    # Tighter focusing (smaller wx*wy) increases energy density ~ 1/(wx*wy), naturally inducing saturation if gain isn't lowered;
-    # capped gently in signal scaling so default views remain well-scaled while preserving physical trend.
     ref_area = 0.5 * 0.5
-    spot_area = max(wx * wy, 1e-4)
-    density_boost = min(8.0, max(0.15, math.sqrt(ref_area / spot_area)))
+    spot_area = max(wx * wy, 1e-6)
+    density_boost = min(12.0, max(0.15, math.sqrt(ref_area / spot_area)))
     electrons_clean = exposure_gain * (0.65 * full_well_e) * density_boost * I_rel
-
     rng = np.random.default_rng(seed)
     electrons_shot = rng.poisson(np.clip(electrons_clean, 0.0, 1e9)).astype(np.float64)
     electrons_noisy = electrons_shot + rng.normal(0.0, read_noise_e, size=electrons_shot.shape)
