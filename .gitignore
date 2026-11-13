@@ -1,0 +1,20 @@
+# Agent & runtime scratch
+.agent_works/
+.optilab_projects/
+
+# Environments & Nix/direnv
+.direnv/
+.venv/
+.env
+
+# Python caches & packaging
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# Frontend dependencies & builds
+frontend/node_modules/
+frontend/dist/
+.DS_Store
