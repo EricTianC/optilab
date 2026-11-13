@@ -1,0 +1,1078 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { COMPONENT_REGISTRY, getWorldPort2D } from "../domain/registry";
+import { wavelengthToColor, type ConstraintSpecDTO, type InstrumentNodeDTO } from "../domain/types";
+import { useOpticalBenchStore } from "../store/useOpticalBenchStore";
+
+interface Camera2D {
+  x: number; // world mm at center
+  y: number; // world mm at center
+  scale: number; // px per mm
+}
+
+interface PendingPortPick {
+  nodeId: string;
+  portName: string;
+  x: number;
+  y: number;
+}
+
+export const Schematic2DCanvas: React.FC = () => {
+  const {
+    project,
+    activeTool,
+    placingKind,
+    snapToGrid,
+    showMechanicalFootprint,
+    showToleranceBand,
+    selectedNodeId,
+    selectedConstraintId,
+    segments,
+    beamSamples,
+    solveReport,
+    toleranceReport,
+    selectNode,
+    selectConstraint,
+    placeComponent,
+    beginNodeDrag,
+    previewNodeDrag,
+    commitNodeDrag,
+    addCoaxialConstraint,
+    addAxialDistanceConstraint,
+    updateConstraintDistance,
+    setTool,
+    setSnapToGrid,
+    setShowMechanicalFootprint,
+  } = useOpticalBenchStore();
+
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [size, setSize] = useState({ width: 800, height: 540 });
+  const [cam, setCam] = useState<Camera2D>({ x: 0, y: 0, scale: 1.55 });
+
+  const [panState, setPanState] = useState<{
+    startX: number;
+    startY: number;
+    camX: number;
+    camY: number;
+    isLeftCandidate?: boolean;
+    moved?: boolean;
+  } | null>(null);
+
+  const [draggingNode, setDraggingNode] = useState<{
+    id: string;
+    offsetX: number;
+    offsetY: number;
+  } | null>(null);
+
+  const [pendingPort, setPendingPort] = useState<PendingPortPick | null>(null);
+  const [hoveredPort, setHoveredPort] = useState<{ nodeId: string; portName: string } | null>(null);
+  const [cursorWorld, setCursorWorld] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+
+  const [editingDim, setEditingDim] = useState<{
+    constraintId: string;
+    screenX: number;
+    screenY: number;
+    value: string;
+  } | null>(null);
+
+  // Observe container dimensions
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        const w = Math.max(100, Math.floor(entry.contentRect.width));
+        const h = Math.max(100, Math.floor(entry.contentRect.height));
+        setSize({ width: w, height: h });
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  // Reset pending port when tool changes
+  useEffect(() => {
+    setPendingPort(null);
+  }, [activeTool]);
+
+  const fitView = useCallback(() => {
+    if (project.nodes.length === 0) {
+      setCam({ x: 0, y: 0, scale: 1.4 });
+      return;
+    }
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    for (const n of project.nodes) {
+      minX = Math.min(minX, n.pose.x - 55);
+      maxX = Math.max(maxX, n.pose.x + 40);
+      minY = Math.min(minY, n.pose.y - 75);
+      maxY = Math.max(maxY, n.pose.y + 75);
+    }
+    const spanX = Math.max(120, maxX - minX);
+    const spanY = Math.max(120, maxY - minY);
+    const padW = Math.max(120, size.width - 70);
+    const padH = Math.max(120, size.height - 70);
+    const nextScale = Math.min(2.4, Math.max(0.45, Math.min(padW / spanX, padH / spanY)));
+    setCam({
+      x: 0.5 * (minX + maxX),
+      y: 0.5 * (minY + maxY),
+      scale: nextScale,
+    });
+  }, [project.nodes, size.width, size.height]);
+
+  // Auto-fit when preset/project switches or viewport initializes
+  const lastFitKeyRef = useRef<string>("");
+  useEffect(() => {
+    const key = `${project.name}:${size.width > 120 ? "ready" : "init"}`;
+    if (size.width > 120 && lastFitKeyRef.current !== key) {
+      lastFitKeyRef.current = key;
+      fitView();
+    }
+  }, [project.name, size.width, fitView]);
+
+  // Press 'F' to fit optical bench in view
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const t = e.target as HTMLElement | null;
+      if (t && (t.tagName === "INPUT" || t.tagName === "SELECT" || t.tagName === "TEXTAREA")) return;
+      if (e.key.toLowerCase() === "f") {
+        fitView();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [fitView]);
+  const worldToScreen = useCallback(
+    (wx: number, wy: number) => ({
+      sx: size.width / 2 + (wx - cam.x) * cam.scale,
+      sy: size.height / 2 - (wy - cam.y) * cam.scale,
+    }),
+    [size, cam]
+  );
+
+  const screenToWorld = useCallback(
+    (sx: number, sy: number) => ({
+      wx: cam.x + (sx - size.width / 2) / cam.scale,
+      wy: cam.y - (sy - size.height / 2) / cam.scale,
+    }),
+    [size, cam]
+  );
+
+  // Draw Canvas2D engineering grid & 25mm breadboard M6 holes
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.floor(size.width * dpr);
+    canvas.height = Math.floor(size.height * dpr);
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    // Light engineering paper background
+    ctx.fillStyle = "#f4f6f9";
+    ctx.fillRect(0, 0, size.width, size.height);
+
+    const pitch = project.bench.gridPitchMm || 25;
+    const halfW = project.bench.widthMm / 2;
+    const halfH = project.bench.heightMm / 2;
+
+    // Bench plate background (#ffffff subtle elevation)
+    const tl = worldToScreen(-halfW, halfH);
+    const br = worldToScreen(halfW, -halfH);
+    ctx.fillStyle = "#ffffff";
+    ctx.strokeStyle = "#94a3b8";
+    ctx.lineWidth = 1.5;
+    ctx.fillRect(tl.sx, tl.sy, br.sx - tl.sx, br.sy - tl.sy);
+    ctx.strokeRect(tl.sx, tl.sy, br.sx - tl.sx, br.sy - tl.sy);
+
+    // Visible world bounds
+    const minW = screenToWorld(0, size.height);
+    const maxW = screenToWorld(size.width, 0);
+    const xStart = Math.floor(Math.max(-halfW, minW.wx) / pitch) * pitch;
+    const xEnd = Math.ceil(Math.min(halfW, maxW.wx) / pitch) * pitch;
+    const yStart = Math.floor(Math.max(-halfH, minW.wy) / pitch) * pitch;
+    const yEnd = Math.ceil(Math.min(halfH, maxW.wy) / pitch) * pitch;
+
+    // Minor grid lines (25 mm)
+    if (pitch * cam.scale >= 12) {
+      ctx.beginPath();
+      ctx.strokeStyle = "#eef2f6";
+      ctx.lineWidth = 1;
+      for (let x = xStart; x <= xEnd; x += pitch) {
+        const p = worldToScreen(x, 0);
+        ctx.moveTo(p.sx, Math.max(0, tl.sy));
+        ctx.lineTo(p.sx, Math.min(size.height, br.sy));
+      }
+      for (let y = yStart; y <= yEnd; y += pitch) {
+        const p = worldToScreen(0, y);
+        ctx.moveTo(Math.max(0, tl.sx), p.sy);
+        ctx.lineTo(Math.min(size.width, br.sx), p.sy);
+      }
+      ctx.stroke();
+    }
+
+    // Major grid lines (4 * pitch = 100 mm)
+    const major = pitch * 4;
+    ctx.beginPath();
+    ctx.strokeStyle = "#dbe2ea";
+    ctx.lineWidth = 1;
+    for (let x = Math.floor(xStart / major) * major; x <= xEnd; x += major) {
+      const p = worldToScreen(x, 0);
+      ctx.moveTo(p.sx, Math.max(0, tl.sy));
+      ctx.lineTo(p.sx, Math.min(size.height, br.sy));
+    }
+    for (let y = Math.floor(yStart / major) * major; y <= yEnd; y += major) {
+      const p = worldToScreen(0, y);
+      ctx.moveTo(Math.max(0, tl.sx), p.sy);
+      ctx.lineTo(Math.min(size.width, br.sx), p.sy);
+    }
+    ctx.stroke();
+
+    // M6 tapped hole dots at pitch intersections
+    if (pitch * cam.scale >= 14) {
+      ctx.fillStyle = "#cbd5e1";
+      for (let x = xStart; x <= xEnd; x += pitch) {
+        for (let y = yStart; y <= yEnd; y += pitch) {
+          const p = worldToScreen(x, y);
+          ctx.beginPath();
+          ctx.arc(p.sx, p.sy, 1.5, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+    }
+
+    // Origin axes marker (0, 0)
+    const orig = worldToScreen(0, 0);
+    ctx.strokeStyle = "#94a3b8";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(orig.sx - 10, orig.sy);
+    ctx.lineTo(orig.sx + 10, orig.sy);
+    ctx.moveTo(orig.sx, orig.sy - 10);
+    ctx.lineTo(orig.sx, orig.sy + 10);
+    ctx.stroke();
+  }, [size, cam, project.bench, worldToScreen, screenToWorld]);
+
+  const laserNode = project.nodes.find((n) => n.kind === "laser");
+  const beamColor = wavelengthToColor(laserNode?.params.wavelength_nm ?? 632.8);
+
+  // Build 2D Gaussian beam envelope polygon in SVG coordinates
+  const beamPolygonPoints = useMemo(() => {
+    if (beamSamples.length < 2) return "";
+    const topPts: string[] = [];
+    const botPts: string[] = [];
+    for (let i = 0; i < beamSamples.length; i++) {
+      const s = beamSamples[i];
+      const prev = beamSamples[Math.max(0, i - 1)];
+      const next = beamSamples[Math.min(beamSamples.length - 1, i + 1)];
+      let tx = next.position_mm[0] - prev.position_mm[0];
+      let ty = next.position_mm[1] - prev.position_mm[1];
+      const len = Math.hypot(tx, ty) || 1;
+      tx /= len;
+      ty /= len;
+      const nx = -ty;
+      const ny = tx;
+      // Exaggerate spot radius visually (3.5x) so waist waisting is readable
+      const rVis = Math.max(s.wx_mm * 3.5, 0.8);
+      const pTop = worldToScreen(s.position_mm[0] + nx * rVis, s.position_mm[1] + ny * rVis);
+      const pBot = worldToScreen(s.position_mm[0] - nx * rVis, s.position_mm[1] - ny * rVis);
+      topPts.push(`${pTop.sx.toFixed(1)},${pTop.sy.toFixed(1)}`);
+      botPts.unshift(`${pBot.sx.toFixed(1)},${pBot.sy.toFixed(1)}`);
+    }
+    return [...topPts, ...botPts].join(" ");
+  }, [beamSamples, worldToScreen]);
+
+  // Build 3-sigma tolerance jitter envelope polygon when enabled
+  const tolerancePolygonPoints = useMemo(() => {
+    if (!showToleranceBand || !toleranceReport || toleranceReport.envelope_3sigma.length < 2) {
+      return "";
+    }
+    const env = toleranceReport.envelope_3sigma;
+    const topPts: string[] = [];
+    const botPts: string[] = [];
+    for (let i = 0; i < env.length; i++) {
+      const e = env[i];
+      const [dx, dy] = e.direction;
+      const len = Math.hypot(dx, dy) || 1;
+      const nx = -dy / len;
+      const ny = dx / len;
+      // Match 3.5x visual scaling used by beamPolygonPoints
+      const rVis = Math.max((e.nominal_wx_mm + e.band_3sigma_mm) * 3.5, 1.2);
+      const pTop = worldToScreen(e.position_mm[0] + nx * rVis, e.position_mm[1] + ny * rVis);
+      const pBot = worldToScreen(e.position_mm[0] - nx * rVis, e.position_mm[1] - ny * rVis);
+      topPts.push(`${pTop.sx.toFixed(1)},${pTop.sy.toFixed(1)}`);
+      botPts.unshift(`${pBot.sx.toFixed(1)},${pBot.sy.toFixed(1)}`);
+    }
+    return [...topPts, ...botPts].join(" ");
+  }, [showToleranceBand, toleranceReport, worldToScreen]);
+
+  const getLocalCoords = (e: React.MouseEvent) => {
+    const rect = containerRef.current?.getBoundingClientRect();
+    if (!rect) return { sx: 0, sy: 0, wx: 0, wy: 0 };
+    const sx = e.clientX - rect.left;
+    const sy = e.clientY - rect.top;
+    const { wx, wy } = screenToWorld(sx, sy);
+    return { sx, sy, wx, wy };
+  };
+
+  const handleMouseDown = (e: React.MouseEvent) => {
+    if (e.button === 1 || e.button === 2 || e.altKey) {
+      e.preventDefault();
+      setPanState({ startX: e.clientX, startY: e.clientY, camX: cam.x, camY: cam.y });
+      return;
+    }
+    if (e.button !== 0) return;
+
+    const { wx, wy } = getLocalCoords(e);
+    if (activeTool === "place" && placingKind) {
+      placeComponent(placingKind, wx, wy);
+      return;
+    }
+    // Left-click on empty bench: allow drag-to-pan, or clear selection on simple click
+    setPanState({
+      startX: e.clientX,
+      startY: e.clientY,
+      camX: cam.x,
+      camY: cam.y,
+      isLeftCandidate: true,
+      moved: false,
+    });
+  };
+
+  const handleMouseMove = (e: React.MouseEvent) => {
+    const { wx, wy } = getLocalCoords(e);
+    setCursorWorld({ x: wx, y: wy });
+
+    if (panState) {
+      const dxPx = e.clientX - panState.startX;
+      const dyPx = e.clientY - panState.startY;
+      const movedEnough = panState.moved || Math.hypot(dxPx, dyPx) > 4;
+      if (movedEnough && !panState.moved) {
+        setPanState({ ...panState, moved: true });
+      }
+      if (movedEnough) {
+        setCam((c) => ({
+          ...c,
+          x: panState.camX - dxPx / c.scale,
+          y: panState.camY + dyPx / c.scale,
+        }));
+      }
+      return;
+    }
+
+    if (draggingNode) {
+      previewNodeDrag(draggingNode.id, wx - draggingNode.offsetX, wy - draggingNode.offsetY);
+    }
+  };
+
+  const handleMouseUp = () => {
+    if (panState) {
+      if (panState.isLeftCandidate && !panState.moved) {
+        selectNode(null);
+        selectConstraint(null);
+        setPendingPort(null);
+      }
+      setPanState(null);
+    }
+    if (draggingNode) {
+      commitNodeDrag();
+      setDraggingNode(null);
+    }
+  };
+
+  const handleWheel = (e: React.WheelEvent) => {
+    e.preventDefault();
+    const { sx, sy, wx, wy } = getLocalCoords(e);
+    const factor = e.deltaY < 0 ? 1.12 : 0.89;
+    setCam((prev) => {
+      const nextScale = Math.min(6.0, Math.max(0.35, prev.scale * factor));
+      return {
+        scale: nextScale,
+        x: wx - (sx - size.width / 2) / nextScale,
+        y: wy + (sy - size.height / 2) / nextScale,
+      };
+    });
+  };
+
+  const handlePortClick = (e: React.MouseEvent, node: InstrumentNodeDTO, portName: string) => {
+    e.stopPropagation();
+    const wp = getWorldPort2D(node, portName);
+    if (!wp) return;
+
+    if (activeTool === "connect_coaxial" || activeTool === "dimension") {
+      if (!pendingPort) {
+        setPendingPort({ nodeId: node.id, portName, x: wp.x, y: wp.y });
+      } else {
+        if (pendingPort.nodeId !== node.id) {
+          if (activeTool === "connect_coaxial") {
+            addCoaxialConstraint(pendingPort.nodeId, pendingPort.portName, node.id, portName);
+          } else {
+            const dist = Math.hypot(wp.x - pendingPort.x, wp.y - pendingPort.y);
+            addAxialDistanceConstraint(
+              pendingPort.nodeId,
+              pendingPort.portName,
+              node.id,
+              portName,
+              Math.max(10, dist)
+            );
+          }
+        }
+        setPendingPort(null);
+        setTool("select");
+      }
+    }
+  };
+
+  const renderComponentSymbol = (node: InstrumentNodeDTO) => {
+    const meta = COMPONENT_REGISTRY[node.kind];
+    const isSelected = node.id === selectedNodeId;
+    const isConflict =
+      solveReport && !solveReport.converged && solveReport.conflicting_constraints.some((s) => s.includes(node.id));
+    const stroke = isConflict
+      ? "#dc2626"
+      : isSelected
+        ? "#2563eb"
+        : node.fixed
+          ? "#0f172a"
+          : "#1e293b";
+
+    const pos = worldToScreen(node.pose.x, node.pose.y);
+    const angleDeg = (-node.pose.rz * 180) / Math.PI;
+    const s = cam.scale;
+    const apR = node.params.aperture_radius_mm ?? 12.7;
+    const fpL = meta.footprintMm.length * s;
+    const fpW = meta.footprintMm.width * s;
+
+    return (
+      <g
+        key={node.id}
+        transform={`translate(${pos.sx}, ${pos.sy})`}
+        style={{ cursor: activeTool === "select" ? (node.fixed ? "pointer" : "move") : "crosshair" }}
+        onMouseDown={(e) => {
+          if (e.button !== 0 || activeTool !== "select") return;
+          e.stopPropagation();
+          selectNode(node.id);
+          if (!node.fixed) {
+            const { wx, wy } = getLocalCoords(e);
+            beginNodeDrag(node.id);
+            setDraggingNode({
+              id: node.id,
+              offsetX: wx - node.pose.x,
+              offsetY: wy - node.pose.y,
+            });
+          }
+        }}
+      >
+        <g transform={`rotate(${angleDeg})`}>
+          {/* Mechanical 1:1 footprint outline */}
+          {showMechanicalFootprint && (
+            <rect
+              x={node.kind === "laser" ? -fpL : -fpL / 2}
+              y={-fpW / 2}
+              width={fpL}
+              height={fpW}
+              rx={2}
+              fill="rgba(255,255,255,0.72)"
+              stroke={isSelected ? "#93c5fd" : "#cbd5e1"}
+              strokeDasharray="3 2"
+              strokeWidth={1}
+            />
+          )}
+
+          {/* Selection halo */}
+          {isSelected && (
+            <rect
+              x={(node.kind === "laser" ? -fpL : -fpL / 2) - 4}
+              y={-fpW / 2 - 4}
+              width={fpL + 8}
+              height={fpW + 8}
+              rx={4}
+              fill="none"
+              stroke="#2563eb"
+              strokeWidth={1.5}
+              strokeDasharray="4 2"
+            />
+          )}
+
+          {/* Optical standard schematic symbols */}
+          {node.kind === "laser" && (
+            <g>
+              <rect
+                x={-44 * s}
+                y={-10 * s}
+                width={42 * s}
+                height={20 * s}
+                rx={2}
+                fill="#ffffff"
+                stroke={stroke}
+                strokeWidth={1.8}
+              />
+              {/* Cavity diode schematic glyph */}
+              <line x1={-34 * s} y1={0} x2={-10 * s} y2={0} stroke="#dc2626" strokeWidth={1.5} />
+              <polygon
+                points={`${-12 * s},${-4 * s} ${-4 * s},0 ${-12 * s},${4 * s}`}
+                fill="#dc2626"
+              />
+              <rect x={-2 * s} y={-4 * s} width={3 * s} height={8 * s} fill={stroke} />
+            </g>
+          )}
+
+          {node.kind === "lens" && (
+            <g>
+              {/* Biconvex lens schematic shape + double arrow */}
+              <path
+                d={`M 0 ${-apR * s} Q ${6 * s} 0 0 ${apR * s} Q ${-6 * s} 0 0 ${-apR * s} Z`}
+                fill="rgba(14, 165, 233, 0.16)"
+                stroke="#0284c7"
+                strokeWidth={1.6}
+              />
+              <line x1={0} y1={-apR * s} x2={0} y2={apR * s} stroke={stroke} strokeWidth={1.5} />
+              {/* Top & bottom outward lens arrows */}
+              <path
+                d={`M ${-3 * s} ${-apR * s + 4 * s} L 0 ${-apR * s} L ${3 * s} ${-apR * s + 4 * s}`}
+                fill="none"
+                stroke={stroke}
+                strokeWidth={1.5}
+              />
+              <path
+                d={`M ${-3 * s} ${apR * s - 4 * s} L 0 ${apR * s} L ${3 * s} ${apR * s - 4 * s}`}
+                fill="none"
+                stroke={stroke}
+                strokeWidth={1.5}
+              />
+            </g>
+          )}
+
+          {node.kind === "camera" && (
+            <g>
+              <rect
+                x={0}
+                y={-11 * s}
+                width={22 * s}
+                height={22 * s}
+                rx={2}
+                fill="#ffffff"
+                stroke={stroke}
+                strokeWidth={1.8}
+              />
+              {/* Sensor active plane on -x face */}
+              <line x1={0} y1={-8 * s} x2={0} y2={8 * s} stroke="#16a34a" strokeWidth={3} />
+              <line x1={5 * s} y1={-6 * s} x2={16 * s} y2={6 * s} stroke="#94a3b8" strokeWidth={1.2} />
+              <line x1={5 * s} y1={6 * s} x2={16 * s} y2={-6 * s} stroke="#94a3b8" strokeWidth={1.2} />
+            </g>
+          )}
+
+          {node.kind === "mirror" && (
+            <g>
+              <line x1={0} y1={-apR * s} x2={0} y2={apR * s} stroke="#d97706" strokeWidth={2.4} />
+              {/* Hatch marks on non-reflective +x back side */}
+              {[-0.8, -0.4, 0, 0.4, 0.8].map((frac, idx) => (
+                <line
+                  key={idx}
+                  x1={0}
+                  y1={frac * apR * s}
+                  x2={4 * s}
+                  y2={(frac - 0.18) * apR * s}
+                  stroke="#64748b"
+                  strokeWidth={1.2}
+                />
+              ))}
+            </g>
+          )}
+
+          {node.kind === "slm" && (
+            <g>
+              <rect
+                x={-4 * s}
+                y={-apR * s}
+                width={8 * s}
+                height={apR * 2 * s}
+                fill="rgba(124, 58, 237, 0.14)"
+                stroke="#7c3aed"
+                strokeWidth={1.6}
+              />
+              <line x1={0} y1={-apR * s} x2={0} y2={apR * s} stroke={stroke} strokeDasharray="2 2" strokeWidth={1.2} />
+            </g>
+          )}
+
+        </g>
+
+        {/* Crisp engineering schematic text tag (non-rotated for readability) */}
+        <g transform={`translate(0, ${-Math.max(apR, 12) * s - 12})`}>
+          <rect
+            x={-36}
+            y={-12}
+            width={72}
+            height={17}
+            rx={3}
+            fill="rgba(255,255,255,0.92)"
+            stroke={isSelected ? "#2563eb" : "#cbd5e1"}
+            strokeWidth={1}
+          />
+          <text
+            textAnchor="middle"
+            y={0}
+            fontSize={10.5}
+            fontWeight={600}
+            fill={isSelected ? "#1d4ed8" : "#0f172a"}
+          >
+            {node.id}
+            {node.kind === "lens" ? ` f=${node.params.focal_length_mm ?? 100}` : ""}
+            {node.fixed ? " [固]" : ""}
+          </text>
+        </g>
+      </g>
+    );
+  };
+
+  // Render SolidWorks-style Smart Dimensions for AxialDistanceConstraints
+  const renderSmartDimensions = (c: ConstraintSpecDTO, idx: number) => {
+    if (c.type !== "axial_distance") return null;
+    const nodeA = project.nodes.find((n) => n.id === c.node_a);
+    const nodeB = project.nodes.find((n) => n.id === c.node_b);
+    if (!nodeA || !nodeB) return null;
+    const pa = getWorldPort2D(nodeA, c.port_a);
+    const pb = getWorldPort2D(nodeB, c.port_b);
+    if (!pa || !pb) return null;
+
+    const p1 = worldToScreen(pa.x, pa.y);
+    const p2 = worldToScreen(pb.x, pb.y);
+    const dx = p2.sx - p1.sx;
+    const dy = p2.sy - p1.sy;
+    const len = Math.hypot(dx, dy) || 1;
+    // Perpendicular offset for dimension line (alternating heights slightly to prevent overlaps)
+    const offsetPx = 42 + (idx % 2) * 18;
+    const nx = -dy / len;
+    const ny = dx / len;
+    const d1 = { x: p1.sx + nx * offsetPx, y: p1.sy + ny * offsetPx };
+    const d2 = { x: p2.sx + nx * offsetPx, y: p2.sy + ny * offsetPx };
+    const mid = { x: (d1.x + d2.x) / 2, y: (d1.y + d2.y) / 2 };
+
+    const isSelected = c.id === selectedConstraintId;
+    const dimColor = !c.enabled ? "#94a3b8" : isSelected ? "#2563eb" : "#334155";
+
+    return (
+      <g
+        key={c.id}
+        style={{ cursor: "pointer" }}
+        onMouseDown={(e) => {
+          e.stopPropagation();
+          selectConstraint(c.id);
+        }}
+        onDoubleClick={(e) => {
+          e.stopPropagation();
+          setEditingDim({
+            constraintId: c.id,
+            screenX: mid.x,
+            screenY: mid.y,
+            value: String(c.distance_mm),
+          });
+        }}
+      >
+        {/* Extension witness lines */}
+        <line x1={p1.sx} y1={p1.sy} x2={d1.x + nx * 4} y2={d1.y + ny * 4} stroke="#94a3b8" strokeDasharray="2 2" strokeWidth={1} />
+        <line x1={p2.sx} y1={p2.sy} x2={d2.x + nx * 4} y2={d2.y + ny * 4} stroke="#94a3b8" strokeDasharray="2 2" strokeWidth={1} />
+        {/* Main dimension line */}
+        <line
+          x1={d1.x}
+          y1={d1.y}
+          x2={d2.x}
+          y2={d2.y}
+          stroke={dimColor}
+          strokeWidth={isSelected ? 1.8 : 1.2}
+          strokeDasharray={c.enabled ? undefined : "4 3"}
+        />
+        <circle cx={d1.x} cy={d1.y} r={2.5} fill={dimColor} />
+        <circle cx={d2.x} cy={d2.y} r={2.5} fill={dimColor} />
+        {/* Dimension value pill */}
+        <rect
+          x={mid.x - 32}
+          y={mid.y - 10}
+          width={64}
+          height={18}
+          rx={3}
+          fill="#ffffff"
+          stroke={isSelected ? "#2563eb" : "#cbd5e1"}
+          strokeWidth={1.2}
+        />
+        <text
+          x={mid.x}
+          y={mid.y + 3}
+          textAnchor="middle"
+          fontSize={10.5}
+          fontWeight={600}
+          fill={dimColor}
+        >
+          {c.distance_mm.toFixed(1)} mm
+        </text>
+      </g>
+    );
+  };
+
+  return (
+    <div
+      ref={containerRef}
+      style={{
+        width: "100%",
+        height: "100%",
+        position: "relative",
+        overflow: "hidden",
+        background: "#f4f6f9",
+        userSelect: "none",
+      }}
+      onContextMenu={(e) => e.preventDefault()}
+    >
+      <canvas
+        ref={canvasRef}
+        style={{ position: "absolute", inset: 0, width: "100%", height: "100%", pointerEvents: "none" }}
+      />
+
+      <svg
+        width={size.width}
+        height={size.height}
+        style={{ position: "absolute", inset: 0, display: "block" }}
+        onMouseDown={handleMouseDown}
+        onMouseMove={handleMouseMove}
+        onMouseUp={handleMouseUp}
+        onWheel={handleWheel}
+      >
+        {/* Optional 3-sigma tolerance envelope band */}
+        {tolerancePolygonPoints && (
+          <polygon points={tolerancePolygonPoints} fill="#f59e0b" fillOpacity={0.22} stroke="#d97706" strokeDasharray="3 2" strokeWidth={0.8} />
+        )}
+
+        {/* 2D Gaussian beam envelope */}
+        {beamPolygonPoints && (
+          <polygon points={beamPolygonPoints} fill={beamColor} fillOpacity={0.14} />
+        )}
+        {/* Optical axis ray centerline segments */}
+        {segments.map((seg, i) => {
+          const p1 = worldToScreen(seg.start_mm[0], seg.start_mm[1]);
+          const p2 = worldToScreen(seg.end_mm[0], seg.end_mm[1]);
+          return (
+            <line
+              key={i}
+              x1={p1.sx}
+              y1={p1.sy}
+              x2={p2.sx}
+              y2={p2.sy}
+              stroke={beamColor}
+              strokeWidth={1.8}
+            />
+          );
+        })}
+
+        {/* Coaxial constraint links */}
+        {project.constraints.map((c) => {
+          if (c.type !== "coaxial") return null;
+          const na = project.nodes.find((n) => n.id === c.node_a);
+          const nb = project.nodes.find((n) => n.id === c.node_b);
+          if (!na || !nb) return null;
+          const pa = getWorldPort2D(na, c.port_a);
+          const pb = getWorldPort2D(nb, c.port_b);
+          if (!pa || !pb) return null;
+          const s1 = worldToScreen(pa.x, pa.y);
+          const s2 = worldToScreen(pb.x, pb.y);
+          const isSel = c.id === selectedConstraintId;
+          return (
+            <line
+              key={c.id}
+              x1={s1.sx}
+              y1={s1.sy}
+              x2={s2.sx}
+              y2={s2.sy}
+              stroke={!c.enabled ? "#cbd5e1" : isSel ? "#2563eb" : "#64748b"}
+              strokeWidth={isSel ? 2 : 1}
+              strokeDasharray="5 4"
+              style={{ cursor: "pointer" }}
+              onMouseDown={(e) => {
+                e.stopPropagation();
+                selectConstraint(c.id);
+              }}
+            />
+          );
+        })}
+
+        {/* Smart Dimensions */}
+        {project.constraints.map((c, idx) => renderSmartDimensions(c, idx))}
+
+        {/* Optical Component Symbols */}
+        {project.nodes.map((n) => renderComponentSymbol(n))}
+
+        {/* Dedicated Top-Most Port Picking Layer (visually separated along port direction in W/D modes) */}
+        {project.nodes.map((node) => {
+          const meta = COMPONENT_REGISTRY[node.kind];
+          const portMode = activeTool === "connect_coaxial" || activeTool === "dimension";
+          return meta.ports.map((pt) => {
+            const wp = getWorldPort2D(node, pt.name);
+            if (!wp) return null;
+            const base = worldToScreen(wp.x, wp.y);
+            const offsetPx = portMode ? 22 : 0;
+            // Screen Y is inverted relative to world Y
+            const hx = base.sx + wp.dx * offsetPx;
+            const hy = base.sy - wp.dy * offsetPx;
+            const isActive = pendingPort?.nodeId === node.id && pendingPort?.portName === pt.name;
+            const isHovered = hoveredPort?.nodeId === node.id && hoveredPort?.portName === pt.name;
+
+            return (
+              <g
+                key={`${node.id}.${pt.name}`}
+                style={{ cursor: portMode ? "pointer" : "inherit" }}
+                onMouseEnter={() => {
+                  if (portMode) setHoveredPort({ nodeId: node.id, portName: pt.name });
+                }}
+                onMouseLeave={() => {
+                  if (isHovered) setHoveredPort(null);
+                }}
+                onMouseDown={(e) => handlePortClick(e, node, pt.name)}
+              >
+                {portMode && (
+                  <line
+                    x1={base.sx}
+                    y1={base.sy}
+                    x2={hx}
+                    y2={hy}
+                    stroke={isActive || isHovered ? "#2563eb" : "#94a3b8"}
+                    strokeWidth={1.5}
+                  />
+                )}
+                {/* Generous invisible hit circle in W/D mode */}
+                {portMode && <circle cx={hx} cy={hy} r={14} fill="transparent" />}
+                <circle
+                  cx={hx}
+                  cy={hy}
+                  r={portMode ? (isActive || isHovered ? 7.5 : 5.5) : 3.2}
+                  fill={isActive ? "#2563eb" : isHovered ? "#dbeafe" : "#ffffff"}
+                  stroke={isActive || isHovered || portMode ? "#2563eb" : meta.accentColor}
+                  strokeWidth={portMode ? 2 : 1.5}
+                />
+                {portMode && (
+                  <g transform={`translate(${hx}, ${hy + (pt.name === "in" ? -14 : 18)})`} pointerEvents="none">
+                    <rect
+                      x={isHovered ? -34 : -14}
+                      y={-9}
+                      width={isHovered ? 68 : 28}
+                      height={14}
+                      rx={3}
+                      fill={isActive || isHovered ? "#1d4ed8" : "rgba(255,255,255,0.95)"}
+                      stroke={isActive || isHovered ? "#1d4ed8" : "#cbd5e1"}
+                      strokeWidth={1}
+                    />
+                    <text
+                      textAnchor="middle"
+                      y={1.5}
+                      fontSize={9.5}
+                      fontWeight={700}
+                      fill={isActive || isHovered ? "#ffffff" : "#334155"}
+                    >
+                      {isHovered ? `${node.id}.${pt.name}` : `.${pt.name}`}
+                    </text>
+                  </g>
+                )}
+              </g>
+            );
+          });
+        })}
+        {/* Rubber-band preview when wiring ports */}
+        {pendingPort && (
+          <line
+            x1={worldToScreen(pendingPort.x, pendingPort.y).sx}
+            y1={worldToScreen(pendingPort.x, pendingPort.y).sy}
+            x2={worldToScreen(cursorWorld.x, cursorWorld.y).sx}
+            y2={worldToScreen(cursorWorld.x, cursorWorld.y).sy}
+            stroke="#2563eb"
+            strokeWidth={1.8}
+            strokeDasharray="4 3"
+          />
+        )}
+
+        {/* Ghost footprint when placing new component */}
+        {activeTool === "place" && placingKind && (
+          <g
+            transform={`translate(${
+              worldToScreen(
+                snapToGrid
+                  ? Math.round(cursorWorld.x / project.bench.gridPitchMm) * project.bench.gridPitchMm
+                  : cursorWorld.x,
+                snapToGrid
+                  ? Math.round(cursorWorld.y / project.bench.gridPitchMm) * project.bench.gridPitchMm
+                  : cursorWorld.y
+              ).sx
+            }, ${
+              worldToScreen(
+                snapToGrid
+                  ? Math.round(cursorWorld.x / project.bench.gridPitchMm) * project.bench.gridPitchMm
+                  : cursorWorld.x,
+                snapToGrid
+                  ? Math.round(cursorWorld.y / project.bench.gridPitchMm) * project.bench.gridPitchMm
+                  : cursorWorld.y
+              ).sy
+            })`}
+            opacity={0.55}
+            pointerEvents="none"
+          >
+            <rect
+              x={-COMPONENT_REGISTRY[placingKind].footprintMm.length * cam.scale * 0.5}
+              y={-COMPONENT_REGISTRY[placingKind].footprintMm.width * cam.scale * 0.5}
+              width={COMPONENT_REGISTRY[placingKind].footprintMm.length * cam.scale}
+              height={COMPONENT_REGISTRY[placingKind].footprintMm.width * cam.scale}
+              fill="rgba(37, 99, 235, 0.12)"
+              stroke="#2563eb"
+              strokeDasharray="3 2"
+            />
+          </g>
+        )}
+      </svg>
+
+      {/* Inline Smart Dimension Editor */}
+      {editingDim && (
+        <form
+          style={{
+            position: "absolute",
+            left: editingDim.screenX - 42,
+            top: editingDim.screenY - 14,
+            zIndex: 20,
+          }}
+          onSubmit={(e) => {
+            e.preventDefault();
+            const val = Number(editingDim.value);
+            if (Number.isFinite(val) && val > 0) {
+              updateConstraintDistance(editingDim.constraintId, val);
+            }
+            setEditingDim(null);
+          }}
+        >
+          <input
+            autoFocus
+            type="number"
+            step={5}
+            value={editingDim.value}
+            onChange={(e) => setEditingDim({ ...editingDim, value: e.target.value })}
+            onBlur={() => setEditingDim(null)}
+            style={{
+              width: 84,
+              padding: "2px 6px",
+              fontSize: 12,
+              fontWeight: 600,
+              border: "2px solid #2563eb",
+              borderRadius: 4,
+              background: "#ffffff",
+              color: "#0f172a",
+              outline: "none",
+              boxShadow: "0 4px 12px rgba(15,23,42,0.15)",
+            }}
+          />
+        </form>
+      )}
+
+      {/* Top-right 2D Canvas View Options */}
+      <div
+        style={{
+          position: "absolute",
+          top: 10,
+          right: 10,
+          display: "flex",
+          alignItems: "center",
+          gap: 8,
+          padding: "3px 8px",
+          borderRadius: 4,
+          border: "1px solid #cbd5e1",
+          background: "rgba(255, 255, 255, 0.92)",
+          fontSize: 11,
+          color: "#475569",
+        }}
+      >
+        <label style={{ display: "flex", alignItems: "center", gap: 3, cursor: "pointer" }}>
+          <input type="checkbox" checked={snapToGrid} onChange={(e) => setSnapToGrid(e.target.checked)} />
+          <span>吸附</span>
+        </label>
+        <label style={{ display: "flex", alignItems: "center", gap: 3, cursor: "pointer" }}>
+          <input
+            type="checkbox"
+            checked={showMechanicalFootprint}
+            onChange={(e) => setShowMechanicalFootprint(e.target.checked)}
+          />
+          <span>外框</span>
+        </label>
+        <span style={{ color: "#cbd5e1" }}>|</span>
+        <button
+          onClick={fitView}
+          title="适配光路居中视野 (F)"
+          style={{
+            border: "none",
+            background: "transparent",
+            padding: 0,
+            color: "#1e293b",
+            fontSize: 11,
+            fontWeight: 600,
+            cursor: "pointer",
+          }}
+        >
+          适配 (F)
+        </button>
+      </div>
+
+      {/* Bottom-left coordinate & scale bar */}
+      <div
+        style={{
+          position: "absolute",
+          bottom: 10,
+          left: 10,
+          maxWidth: "calc(100% - 175px)",
+          padding: "4px 10px",
+          borderRadius: 4,
+          background: "rgba(255, 255, 255, 0.92)",
+          border: "1px solid #cbd5e1",
+          fontSize: 11,
+          color: "#475569",
+          display: "flex",
+          alignItems: "center",
+          gap: 10,
+          overflow: "hidden",
+          whiteSpace: "nowrap",
+          pointerEvents: "none",
+        }}
+      >
+        <span>2D 原理图</span>
+        <span>
+          ({cursorWorld.x.toFixed(1)}, {cursorWorld.y.toFixed(1)}) mm
+        </span>
+        <span>孔距 {project.bench.gridPitchMm}mm</span>
+        {activeTool === "connect_coaxial" && (
+          <span style={{ color: "#2563eb", fontWeight: 600 }}>
+            {pendingPort ? `已选 ${pendingPort.nodeId}.${pendingPort.portName}，点击目标端口` : "点击起始端口"}
+          </span>
+        )}
+        {activeTool === "dimension" && (
+          <span style={{ color: "#2563eb", fontWeight: 600 }}>
+            {pendingPort ? `已选 ${pendingPort.nodeId}.${pendingPort.portName}，点击另一端口` : "依次点击两端口"}
+          </span>
+        )}
+      </div>
+
+      {/* Bottom-right DoF status badge */}
+      {solveReport && (
+        <div
+          style={{
+            position: "absolute",
+            bottom: 10,
+            right: 10,
+            padding: "4px 10px",
+            borderRadius: 4,
+            background: "#ffffff",
+            border: `1px solid ${solveReport.converged ? "#86efac" : "#fca5a5"}`,
+            color: solveReport.converged ? "#15803d" : "#b91c1c",
+            fontSize: 11,
+            fontWeight: 600,
+          }}
+        >
+          {solveReport.converged
+            ? solveReport.dof_remaining === 0
+              ? `完全约束 · DoF 0/${solveReport.dof_total}`
+              : `欠约束 · 剩余 ${solveReport.dof_remaining}/${solveReport.dof_total} DoF`
+            : `过约束冲突 · 残差 ${solveReport.max_residual.toExponential(1)}`}
+        </div>
+      )}
+    </div>
+  );
+};

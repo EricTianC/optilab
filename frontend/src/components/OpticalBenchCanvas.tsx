@@ -1,0 +1,298 @@
+import React, { useMemo } from "react";
+import { Canvas } from "@react-three/fiber";
+import { Grid, Line, OrbitControls } from "@react-three/drei";
+import * as THREE from "three";
+import { COMPONENT_REGISTRY } from "../domain/registry";
+import { wavelengthToColor, type BeamSamplePointDTO, type InstrumentNodeDTO, type OpticalSegmentDTO } from "../domain/types";
+import { useOpticalBenchStore } from "../store/useOpticalBenchStore";
+
+function InstrumentMesh({
+  node,
+  selected,
+  onSelect,
+}: {
+  node: InstrumentNodeDTO;
+  selected: boolean;
+  onSelect: () => void;
+}) {
+  const meta = COMPONENT_REGISTRY[node.kind];
+  const color = meta.accentColor;
+  const position: [number, number, number] = [node.pose.x, node.pose.z, -node.pose.y];
+  const euler = useMemo(() => {
+    const m = new THREE.Matrix4();
+    const rx = new THREE.Matrix4().makeRotationX(node.pose.rx);
+    const ry = new THREE.Matrix4().makeRotationY(node.pose.rz);
+    const rz = new THREE.Matrix4().makeRotationZ(-node.pose.ry);
+    m.multiplyMatrices(ry, rz).multiply(rx);
+    return new THREE.Euler().setFromRotationMatrix(m);
+  }, [node.pose.rx, node.pose.ry, node.pose.rz]);
+
+  const apR = node.params.aperture_radius_mm ?? 12.7;
+
+  return (
+    <group
+      position={position}
+      rotation={euler}
+      onClick={(e) => {
+        e.stopPropagation();
+        onSelect();
+      }}
+    >
+      {/* Stainless steel optical post & pedestal base */}
+      <mesh position={[0, -node.pose.z / 2, 0]}>
+        <cylinderGeometry args={[3.5, 3.5, node.pose.z, 16]} />
+        <meshStandardMaterial color="#94a3b8" metalness={0.65} roughness={0.35} />
+      </mesh>
+      <mesh position={[0, -node.pose.z + 2.5, 0]}>
+        <cylinderGeometry args={[9.5, 9.5, 5, 20]} />
+        <meshStandardMaterial color="#475569" metalness={0.5} roughness={0.45} />
+      </mesh>
+
+      {/* Optical body */}
+      {node.kind === "lens" ? (
+        <group>
+          <mesh rotation={[0, 0, Math.PI / 2]}>
+            <cylinderGeometry args={[apR, apR, 3.5, 36]} />
+            <meshPhysicalMaterial color="#38bdf8" transparent opacity={0.55} roughness={0.1} metalness={0.05} />
+          </mesh>
+          <mesh rotation={[0, Math.PI / 2, 0]}>
+            <torusGeometry args={[apR + 1.5, 1.5, 12, 36]} />
+            <meshStandardMaterial color={selected ? "#2563eb" : "#334155"} metalness={0.6} roughness={0.35} />
+          </mesh>
+        </group>
+      ) : node.kind === "mirror" ? (
+        <group>
+          <mesh position={[1.5, 0, 0]}>
+            <boxGeometry args={[3, apR * 2, apR * 2]} />
+            <meshStandardMaterial color="#475569" metalness={0.5} roughness={0.4} />
+          </mesh>
+          <mesh position={[-0.2, 0, 0]}>
+            <boxGeometry args={[0.8, apR * 1.9, apR * 1.9]} />
+            <meshStandardMaterial color={selected ? "#2563eb" : "#eab308"} metalness={0.9} roughness={0.1} />
+          </mesh>
+        </group>
+      ) : node.kind === "laser" ? (
+        <group>
+          <mesh position={[-22, 0, 0]}>
+            <boxGeometry args={[44, 22, 22]} />
+            <meshStandardMaterial color={selected ? "#1e40af" : "#334155"} metalness={0.45} roughness={0.4} />
+          </mesh>
+          <mesh position={[1, 0, 0]} rotation={[0, 0, Math.PI / 2]}>
+            <cylinderGeometry args={[4, 4, 4, 16]} />
+            <meshStandardMaterial color="#dc2626" />
+          </mesh>
+        </group>
+      ) : (
+        <group>
+          <mesh>
+            <boxGeometry args={[18, 22, 22]} />
+            <meshStandardMaterial color={selected ? "#2563eb" : color} metalness={0.35} roughness={0.4} />
+          </mesh>
+          <mesh position={[-9.5, 0, 0]}>
+            <boxGeometry args={[1.5, 12, 12]} />
+            <meshStandardMaterial color="#0f172a" roughness={0.2} />
+          </mesh>
+        </group>
+      )}
+
+      <LabelSprite
+        text={`${node.id}${node.kind === "lens" ? ` f=${node.params.focal_length_mm ?? 100}` : ""}`}
+        borderColor={selected ? "#2563eb" : "#94a3b8"}
+        bg={selected ? "#eff6ff" : "#ffffff"}
+        textColor={selected ? "#1d4ed8" : "#0f172a"}
+        yOffset={apR + 15}
+      />
+    </group>
+  );
+}
+
+function LabelSprite({
+  text,
+  borderColor,
+  bg,
+  textColor,
+  yOffset,
+}: {
+  text: string;
+  borderColor: string;
+  bg: string;
+  textColor: string;
+  yOffset: number;
+}) {
+  const texture = useMemo(() => {
+    const canvas = document.createElement("canvas");
+    canvas.width = 256;
+    canvas.height = 64;
+    const ctx = canvas.getContext("2d");
+    if (ctx) {
+      ctx.fillStyle = bg;
+      ctx.strokeStyle = borderColor;
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.roundRect(4, 4, 248, 56, 10);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = textColor;
+      ctx.font = "bold 25px sans-serif";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(text, 128, 34);
+    }
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.needsUpdate = true;
+    return tex;
+  }, [text, borderColor, bg, textColor]);
+
+  return (
+    <sprite position={[0, yOffset, 0]} scale={[44, 11, 1]}>
+      <spriteMaterial map={texture} transparent depthTest={false} />
+    </sprite>
+  );
+}
+
+function GaussianBeamEnvelope({
+  segments,
+  samples,
+  beamColor,
+}: {
+  segments: OpticalSegmentDTO[];
+  samples: BeamSamplePointDTO[];
+  beamColor: string;
+}) {
+  const centerlinePoints = useMemo(() => {
+    const pts: [number, number, number][] = [];
+    for (const seg of segments) {
+      pts.push([seg.start_mm[0], seg.start_mm[2], -seg.start_mm[1]]);
+      pts.push([seg.end_mm[0], seg.end_mm[2], -seg.end_mm[1]]);
+    }
+    return pts;
+  }, [segments]);
+
+  const envelopeGeometry = useMemo(() => {
+    if (samples.length < 2) return null;
+    const radialSegs = 20;
+    const positions: number[] = [];
+    const indices: number[] = [];
+
+    for (let i = 0; i < samples.length; i++) {
+      const s = samples[i];
+      const p = new THREE.Vector3(s.position_mm[0], s.position_mm[2], -s.position_mm[1]);
+      const prev = samples[Math.max(0, i - 1)];
+      const next = samples[Math.min(samples.length - 1, i + 1)];
+      const tangent = new THREE.Vector3(
+        next.position_mm[0] - prev.position_mm[0],
+        next.position_mm[2] - prev.position_mm[2],
+        -(next.position_mm[1] - prev.position_mm[1])
+      ).normalize();
+      if (tangent.lengthSq() < 1e-8) tangent.set(1, 0, 0);
+
+      const up = new THREE.Vector3(0, 1, 0);
+      if (Math.abs(tangent.dot(up)) > 0.95) up.set(1, 0, 0);
+      const binorm = new THREE.Vector3().crossVectors(tangent, up).normalize();
+      const norm = new THREE.Vector3().crossVectors(binorm, tangent).normalize();
+
+      const rx = Math.max(s.wx_mm * 4.0, 0.35);
+      const ry = Math.max(s.wy_mm * 4.0, 0.35);
+
+      for (let j = 0; j <= radialSegs; j++) {
+        const theta = (2 * Math.PI * j) / radialSegs;
+        const offset = new THREE.Vector3()
+          .addScaledVector(binorm, rx * Math.cos(theta))
+          .addScaledVector(norm, ry * Math.sin(theta));
+        positions.push(p.x + offset.x, p.y + offset.y, p.z + offset.z);
+      }
+    }
+
+    const ringStride = radialSegs + 1;
+    for (let i = 0; i < samples.length - 1; i++) {
+      for (let j = 0; j < radialSegs; j++) {
+        const a = i * ringStride + j;
+        const b = (i + 1) * ringStride + j;
+        const c = (i + 1) * ringStride + (j + 1);
+        const d = i * ringStride + (j + 1);
+        indices.push(a, b, d, b, c, d);
+      }
+    }
+
+    const geom = new THREE.BufferGeometry();
+    geom.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+    geom.setIndex(indices);
+    geom.computeVertexNormals();
+    return geom;
+  }, [samples]);
+
+  return (
+    <group>
+      {centerlinePoints.length >= 2 && <Line points={centerlinePoints} color={beamColor} lineWidth={2.2} />}
+      {envelopeGeometry && (
+        <mesh geometry={envelopeGeometry}>
+          <meshBasicMaterial color={beamColor} transparent opacity={0.22} side={THREE.DoubleSide} depthWrite={false} />
+        </mesh>
+      )}
+    </group>
+  );
+}
+
+export const OpticalBenchCanvas: React.FC = () => {
+  const { project, segments, beamSamples, selectedNodeId, selectNode } = useOpticalBenchStore();
+  const laserNode = project.nodes.find((n) => n.kind === "laser");
+  const beamColor = wavelengthToColor(laserNode?.params.wavelength_nm ?? 632.8);
+  const gridPitchMm = project.bench.gridPitchMm;
+
+  return (
+    <div style={{ width: "100%", height: "100%", background: "#eef2f6", position: "relative" }}>
+      <Canvas
+        camera={{ position: [260, 260, 260], fov: 40, near: 1, far: 5000 }}
+        onPointerMissed={() => selectNode(null)}
+      >
+        <color attach="background" args={["#eef2f6"]} />
+        <ambientLight intensity={0.9} />
+        <directionalLight position={[300, 500, 250]} intensity={1.1} />
+        <directionalLight position={[-250, 200, -250]} intensity={0.5} />
+
+        {/* Machined optical breadboard */}
+        <mesh position={[0, -6, 0]}>
+          <boxGeometry args={[project.bench.widthMm, 12, project.bench.heightMm]} />
+          <meshStandardMaterial color="#dce3ec" metalness={0.2} roughness={0.65} />
+        </mesh>
+        <Grid
+          position={[0, 0.2, 0]}
+          args={[project.bench.widthMm, project.bench.heightMm]}
+          cellSize={gridPitchMm}
+          sectionSize={gridPitchMm * 4}
+          cellColor="#cbd5e1"
+          sectionColor="#94a3b8"
+          fadeDistance={2000}
+        />
+
+        {project.nodes.map((node) => (
+          <InstrumentMesh
+            key={node.id}
+            node={node}
+            selected={node.id === selectedNodeId}
+            onSelect={() => selectNode(node.id)}
+          />
+        ))}
+        <GaussianBeamEnvelope segments={segments} samples={beamSamples} beamColor={beamColor} />
+        <OrbitControls target={[0, 80, 0]} makeDefault />
+      </Canvas>
+
+      <div
+        style={{
+          position: "absolute",
+          bottom: 10,
+          left: 10,
+          padding: "4px 10px",
+          background: "rgba(255, 255, 255, 0.92)",
+          border: "1px solid #cbd5e1",
+          borderRadius: 4,
+          fontSize: 11,
+          color: "#475569",
+          pointerEvents: "none",
+        }}
+      >
+        3D 装配体视口 · 左键旋转 / 右键平移 / 滚轮缩放 · 平台螺孔 {gridPitchMm} mm · 光束包络 4× 放大
+      </div>
+    </div>
+  );
+};
