@@ -1,4 +1,4 @@
-"""Command-line end-to-end demo for OptiLab CAD, Gaussian/Diffraction Sim, and SLM+Camera Twin."""
+"""Command-line end-to-end demo for OptiLab CAD, Gaussian/Diffraction Sim, and Tier-3 Bench Twin."""
 
 from __future__ import annotations
 
@@ -15,30 +15,21 @@ from optilab.cad.constraints import (
     make_camera,
     make_laser_source,
     make_mirror,
+    make_slm,
     make_thin_lens,
 )
 from optilab.core.se3 import Pose6D
 from optilab.sim.diffraction import (
-    WavefieldGrid,
-    angular_spectrum_propagate,
-    apply_thin_lens,
-    apply_zernike_aberration,
+    compute_autograd_jacobian,
+    compute_intensity_metrics,
 )
 from optilab.sim.gaussian import propagate_gaussian_workbench
-from optilab.twin.error_model import (
-    InstrumentErrorSpec,
-    compute_intensity_metrics,
-    compute_jacobian_sensitivity,
-    run_monte_carlo_tolerance,
+from optilab.sim.tolerance import analyze_workbench_tolerance
+from optilab.twin.bench_twin import (
+    compile_bench_wavefront,
+    infer_alignment_errors_from_camera,
+    optimize_slm_to_target,
 )
-from optilab.twin.slm_camera import (
-    AlignmentErrorConfig,
-    CameraSensorModel,
-    SLMCameraOptimizer,
-    SLMHardwareModel,
-)
-
-
 def main() -> None:
     print("=== OptiLab CAD & Differentiable Optical Digital Twin Demo ===\n")
 
@@ -96,105 +87,91 @@ def main() -> None:
         print(f"  Segment {seg.from_node_id} -> {seg.to_node_id}: length={seg.length_mm:.4f} mm, dir={np.round(seg.direction, 4).tolist()}")
 
     # ------------------------------------------------------------------
-    # Part 2: Ideal Gaussian ABCD/q Simulation
+    # Part 2: Ideal Gaussian ABCD/q & Tier-2 Tolerance Analysis
     # ------------------------------------------------------------------
     gauss = propagate_gaussian_workbench(assembly)
-    print("\n[Part 2] Gaussian ABCD/q Propagation")
+    print("\n[Part 2] Gaussian ABCD/q Propagation & Tier-2 Tolerance")
     print(f"  Final Spot Radius (Cam): wx={gauss.final_state.wx_mm:.5f} mm, wy={gauss.final_state.wy_mm:.5f} mm")
     print(f"  Cumulative Gouy Phase  : {gauss.final_state.gouy_phase_rad:.4f} rad")
-    print(f"  Power Transmission     : {gauss.final_state.power_transmission:.6f}")
-
-    # ------------------------------------------------------------------
-    # Part 3: Error Sensitivity, Monte Carlo & SLM+Camera Compensation
-    # ------------------------------------------------------------------
-    grid = WavefieldGrid(nx=128, ny=128, dx_um=25.0, wavelength_nm=632.8)
-    u0 = grid.make_gaussian_beam(waist_radius_mm=0.60)
-    with torch.no_grad():
-        ideal_focus = angular_spectrum_propagate(
-            apply_thin_lens(u0, grid, focal_length_mm=200.0), grid, distance_mm=200.0
-        )
-        ideal_peak = float(torch.max(torch.abs(ideal_focus) ** 2).item())
-
-    def path_metrics_fn(p: torch.Tensor) -> torch.Tensor:
-        u = apply_thin_lens(
-            u0, grid, focal_length_mm=200.0 * (1.0 + p[6]), decenter_mm=(p[0], p[1]), tilt_rad=(p[3], p[4])
-        )
-        u = apply_zernike_aberration(u, grid, p[7:], radius_mm=1.0)
-        u_cam = angular_spectrum_propagate(u, grid, distance_mm=200.0 + p[2])
-        intensity = torch.abs(u_cam) ** 2
-        return compute_intensity_metrics(intensity, grid, ideal_peak=ideal_peak)
-
-    jac = compute_jacobian_sensitivity(
-        path_metrics_fn,
-        torch.zeros(13, dtype=grid.dtype),
-        metric_names=["cx_mm", "cy_mm", "w_mm", "strehl"],
-    )
-    print("\n[Part 3A] Autograd Jacobian Sensitivity & Monte Carlo Tolerance")
-    print(f"  d(cx)/d(dx) = {jac['cx_mm'][0]:.4f}, d(cy)/d(dy) = {jac['cy_mm'][1]:.4f}")
-
-    def mc_path_fn(perts: dict[str, torch.Tensor]) -> torch.Tensor:
-        p = perts["lens1"]
-        u = apply_thin_lens(
-            u0, grid, focal_length_mm=200.0 * (1.0 + p[6]), decenter_mm=(p[0], p[1]), tilt_rad=(p[3], p[4])
-        )
-        u = apply_zernike_aberration(u, grid, p[7:], radius_mm=1.0)
-        u_cam = angular_spectrum_propagate(u, grid, distance_mm=200.0 + p[2])
-        return torch.abs(u_cam) ** 2
-
-    mc_report = run_monte_carlo_tolerance(
-        mc_path_fn,
-        specs=[
-            InstrumentErrorSpec(
-                "lens1",
-                pos_std_mm=(0.05, 0.05, 0.5),
-                rot_std_mrad=(0.5, 0.5, 0.0),
-                focal_rel_std=0.005,
-                zernike_std_rad=0.15,
-            )
-        ],
-        grid=grid,
+    mc_report = analyze_workbench_tolerance(
+        assembly,
+        {"l1": {"pos_std_mm": 0.05, "tilt_std_mrad": 0.5, "focal_rel_std": 0.005}},
         num_trials=24,
     )
     print(
-        f"  MC Centroid RMS={mc_report.centroid_rms_mm:.4f} mm | "
-        f"Strehl P10/P50/P90 = {mc_report.strehl_p10:.3f}/{mc_report.strehl_p50:.3f}/{mc_report.strehl_p90:.3f}"
+        f"  Tier-2 MC Centroid RMS={mc_report['monte_carlo']['centroid_rms_mm']:.4f} mm | "
+        f"Within-Aperture={100.0 * mc_report['monte_carlo']['within_aperture_rate']:.1f}%"
     )
 
-    slm_opt = SLMCameraOptimizer(
-        grid=grid,
-        slm=SLMHardwareModel(nx=128, ny=128, pixel_pitch_um=25.0, bit_depth=8, fill_factor=0.92, crosstalk_sigma_px=0.45),
-        camera=CameraSensorModel(nx=128, ny=128, pixel_pitch_um=25.0),
-        error_config=AlignmentErrorConfig(
-            lens_decenter_x_mm=0.4,
-            lens_decenter_y_mm=-0.3,
-            lens_defocus_mm=4.0,
-            zernike_coeffs_rad=[0.0, 0.0, 0.0, 1.0, 1.4, -0.7, 0.0, 0.5, 0.9],
-        ),
+    # ------------------------------------------------------------------
+    # Part 3: Unified Tier-3 Differentiable Wavefront DAG Compiler
+    # ------------------------------------------------------------------
+    slm_bench = OpticalBenchAssembly()
+    slm_bench.add_node(make_laser_source("laser1", pose=Pose6D(0.0, 0.0, 100.0), fixed=True, wavelength_nm=632.8, waist_radius_mm=0.60))
+    slm_bench.add_node(make_slm("slm1", pose=Pose6D(50.0, 0.0, 100.0), pixel_pitch_um=25.0))
+    slm_bench.add_node(make_thin_lens("lens1", focal_length_mm=200.0, pose=Pose6D(70.0, 0.0, 100.0)))
+    slm_bench.add_node(make_camera("cam1", pose=Pose6D(270.0, 0.0, 100.0)))
+    slm_bench.add_constraint(CoaxialConstraint("laser1", "out", "slm1", "in"))
+    slm_bench.add_constraint(AxialDistanceConstraint("laser1", "out", "slm1", "in", distance_mm=50.0))
+    slm_bench.add_constraint(CoaxialConstraint("slm1", "out", "lens1", "in"))
+    slm_bench.add_constraint(AxialDistanceConstraint("slm1", "out", "lens1", "in", distance_mm=20.0))
+    slm_bench.add_constraint(CoaxialConstraint("lens1", "out", "cam1", "in"))
+    slm_bench.add_constraint(AxialDistanceConstraint("lens1", "out", "cam1", "in", distance_mm=200.0))
+    slm_bench.solve_constraints()
+
+    err_specs = {
+        "lens1": {
+            "dx_mm": 0.4,
+            "dy_mm": -0.3,
+            "dz_mm": 4.0,
+            "zernike_oblique_astig_rad": 1.0,
+            "zernike_defocus_rad": 1.4,
+            "zernike_vertical_astig_rad": -0.7,
+        }
+    }
+    compiled = compile_bench_wavefront(slm_bench, error_specs=err_specs, nx=128, dx_um=25.0, device="auto")
+    ideal_peak = float(torch.max(compiled.ideal_reference_intensity()).item())
+
+    def path_metrics_fn(p: torch.Tensor) -> torch.Tensor:
+        intensity = compiled.forward(
+            perturbation_overrides={"lens1": {"dx_mm": p[0], "dy_mm": p[1], "dz_mm": p[2]}}
+        )
+        return compute_intensity_metrics(intensity, compiled.grid, ideal_peak=ideal_peak)
+
+    jac = compute_autograd_jacobian(
+        path_metrics_fn,
+        torch.zeros(3, dtype=compiled.grid.dtype, device=compiled.grid.device),
+        metric_names=["cx_mm", "cy_mm", "w_mm", "strehl"],
     )
-    opt_res = slm_opt.optimize_wavefront_compensation(steps=80, lr=0.35)
-    print("\n[Part 3B] SLM + Camera Closed-Loop Wavefront Compensation")
+    print(f"\n[Part 3A] Tier-3 Autograd Jacobian (device={compiled.grid.device})")
+    print(f"  d(cx)/d(dx) = {jac['cx_mm'][0]:.4f}, d(cy)/d(dy) = {jac['cy_mm'][1]:.4f}")
+
+    opt_res = optimize_slm_to_target(compiled, slm_node_id="slm1", steps=80, lr=0.35)
+    print("\n[Part 3B] Tier-3 SLM + Camera Closed-Loop Wavefront Compensation")
     print(
         f"  Strehl: {opt_res.initial_strehl:.4f} -> {opt_res.final_strehl:.4f} "
         f"(gain={opt_res.strehl_gain:.2f}x, PCC={opt_res.target_pcc:.4f})"
     )
 
-    # Phase diversity error calibration
+    clean_compiled = compile_bench_wavefront(slm_bench, error_specs=None, nx=128, dx_um=25.0, device=compiled.grid.device)
+    g = clean_compiled.grid
     probes = [
-        torch.full((128, 128), math.pi, dtype=grid.dtype),
-        math.pi + 1.5 * ((grid.X ** 2 + grid.Y ** 2) / (1.0 ** 2)),
-        math.pi - 1.5 * ((grid.X ** 2 + grid.Y ** 2) / (1.0 ** 2)),
-        math.pi + 1.2 * ((grid.X ** 2 - grid.Y ** 2) / (1.0 ** 2)),
+        torch.full((128, 128), math.pi, dtype=g.dtype, device=g.device),
+        math.pi + 1.5 * ((g.X ** 2 + g.Y ** 2) / (1.0 ** 2)),
+        math.pi - 1.5 * ((g.X ** 2 + g.Y ** 2) / (1.0 ** 2)),
+        math.pi + 1.2 * ((g.X ** 2 - g.Y ** 2) / (1.0 ** 2)),
     ]
     true_dx, true_dy, true_dz = 0.25, -0.18, 2.5
     with torch.no_grad():
         meas = [
-            slm_opt.forward_optical_bench(
-                p, decenter_x_mm=true_dx, decenter_y_mm=true_dy, defocus_mm=true_dz
+            clean_compiled.forward(
+                slm_phase_overrides={"slm1": p},
+                perturbation_overrides={"lens1": {"dx_mm": true_dx, "dy_mm": true_dy, "dz_mm": true_dz}},
             )
             for p in probes
         ]
-    est = slm_opt.calibrate_alignment_errors_from_camera(meas, probes, steps=80, lr=0.03)
-    print("\n[Part 3C] Phase Diversity Alignment Error Calibration")
+    est = infer_alignment_errors_from_camera(clean_compiled, "lens1", probes, meas, steps=80, lr=0.03)
+    print("\n[Part 3C] Tier-3 Phase Diversity Alignment Error Calibration")
     print(
         f"  True (dx, dy, dz) = ({true_dx:.3f}, {true_dy:.3f}, {true_dz:.3f}) mm | "
         f"Est = ({est['decenter_x_mm']:.4f}, {est['decenter_y_mm']:.4f}, {est['defocus_mm']:.4f}) mm"

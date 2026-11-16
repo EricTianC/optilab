@@ -21,6 +21,7 @@ DEFAULT_ERROR_SPEC: dict[str, float] = {
     "dz_mm": 0.0,
     "tilt_x_mrad": 0.0,
     "tilt_y_mrad": 0.0,
+    "focal_rel": 0.0,
     "pos_std_mm": 0.02,
     "tilt_std_mrad": 0.2,
     "focal_rel_std": 0.005,
@@ -40,6 +41,8 @@ def normalize_error_spec(raw: dict[str, Any] | None) -> dict[str, float]:
                 raise ValueError(f"error_spec.{k} must be >= 0.")
             if k == "focal_rel_std" and not (0.0 <= val < 0.5):
                 raise ValueError("error_spec.focal_rel_std must be in [0, 0.5).")
+            if k == "focal_rel" and not (-0.5 < val < 0.5):
+                raise ValueError("error_spec.focal_rel must be in (-0.5, 0.5).")
             out[k] = val
     return out
 
@@ -59,6 +62,43 @@ class PerturbedTraceResult:
     target_wy_mm: float
     target_aperture_mm: float
     within_aperture: bool
+    stage_cx_mm: list[float] = field(default_factory=list)
+    stage_cy_mm: list[float] = field(default_factory=list)
+    chain_segments: list[Any] = field(default_factory=list)
+    stage_node_ids: list[str] = field(default_factory=list)
+    stage_wx_mm: list[float] = field(default_factory=list)
+    stage_wy_mm: list[float] = field(default_factory=list)
+    stage_tx_rad: list[float] = field(default_factory=list)
+    stage_ty_rad: list[float] = field(default_factory=list)
+    final_qx: complex = 1j
+    final_qy: complex = 1j
+
+
+def _extract_branch_chain(segments: list[Any], target_node_id: str | None = None) -> list[Any]:
+    """Extract the unique root-to-target segment chain from a possibly branched trace."""
+    if not segments:
+        return []
+    end_idx: int | None = None
+    if target_node_id is not None:
+        for i, seg in enumerate(segments):
+            if seg.to_node_id == target_node_id:
+                end_idx = i
+                break
+    if end_idx is None:
+        for i, seg in enumerate(segments):
+            if seg.to_port == "in" and all(s.parent_segment_index != i for s in segments):
+                end_idx = i
+                break
+    if end_idx is None:
+        end_idx = len(segments) - 1
+
+    chain = []
+    curr: int | None = end_idx
+    while curr is not None:
+        chain.append(segments[curr])
+        curr = segments[curr].parent_segment_index
+    chain.reverse()
+    return chain
 
 
 def _trace_perturbed_trial(
@@ -66,9 +106,11 @@ def _trace_perturbed_trial(
     node_perts: dict[str, dict[str, float]],
     sample_points_per_segment: int = 12,
     source_id: str | None = None,
+    target_node_id: str | None = None,
 ) -> PerturbedTraceResult:
     """Propagate 3D misaligned chief-ray offset + astigmatic Gaussian q across CAD segments."""
-    segments = assembly.trace_optical_axis(source_id=source_id)
+    all_segments = assembly.trace_optical_axis(source_id=source_id)
+    segments = _extract_branch_chain(all_segments, target_node_id=target_node_id)
     if not segments:
         raise ValueError("No optical propagation segments found.")
 
@@ -96,8 +138,14 @@ def _trace_perturbed_trial(
     cy_list: list[float] = []
     wx_list: list[float] = []
     wy_list: list[float] = []
-
     last_ap_r = 5.0
+    stage_cx: list[float] = []
+    stage_cy: list[float] = []
+    stage_node_ids: list[str] = []
+    stage_wx_mm: list[float] = []
+    stage_wy_mm: list[float] = []
+    stage_tx_rad: list[float] = []
+    stage_ty_rad: list[float] = []
     for seg_idx, seg in enumerate(segments):
         to_node = assembly.nodes[seg.to_node_id]
         tp = node_perts.get(seg.to_node_id, {})
@@ -125,7 +173,13 @@ def _trace_perturbed_trial(
         qy = abcd_propagate_q(qy, 1.0, L_eff, 0.0, 1.0)
         z_cum += L_eff
         dz_prev = dz_curr
-
+        stage_cx.append(float(cx))
+        stage_cy.append(float(cy))
+        stage_node_ids.append(seg.to_node_id)
+        stage_wx_mm.append(float(spot_radius_mm(qx, wavelength_mm, m2)))
+        stage_wy_mm.append(float(spot_radius_mm(qy, wavelength_mm, m2)))
+        stage_tx_rad.append(float(tx))
+        stage_ty_rad.append(float(ty))
         # Element interaction
         dx_elem = float(tp.get("dx_mm", 0.0))
         dy_elem = float(tp.get("dy_mm", 0.0))
@@ -148,7 +202,6 @@ def _trace_perturbed_trial(
             qx = abcd_propagate_q(qx, 1.0, 0.0, -1.0 / ft, 1.0)
             qy = abcd_propagate_q(qy, 1.0, 0.0, -1.0 / fs, 1.0)
         elif to_node.kind == "mirror":
-            # Mirror tilt alpha deflects reflected beam by 2 * alpha
             tx = tx + 2.0 * tilt_x_elem
             ty = ty + 2.0 * tilt_y_elem
             roc = float(to_node.params.get("roc_mm", float("inf")))
@@ -159,14 +212,47 @@ def _trace_perturbed_trial(
                 fs = f_act / cos_theta
                 qx = abcd_propagate_q(qx, 1.0, 0.0, -1.0 / ft, 1.0)
                 qy = abcd_propagate_q(qy, 1.0, 0.0, -1.0 / fs, 1.0)
-        elif to_node.kind in ("slm", "aperture") and seg_idx < len(segments) - 1:
+        elif to_node.kind == "beamsplitter":
+            if seg_idx + 1 < len(segments):
+                nxt_b = segments[seg_idx + 1].branch_id
+                if nxt_b == "R" or nxt_b.endswith(".R"):
+                    tx = tx + 2.0 * tilt_x_elem
+                    ty = ty + 2.0 * tilt_y_elem
+        elif to_node.kind == "slm":
+            layers = to_node.meta.get("phase_layers", [])
+            slm_tx_mrad = 0.0
+            slm_ty_mrad = 0.0
+            slm_diopter = 0.0
+            for layer in layers:
+                if not layer.get("enabled", True):
+                    continue
+                lk = layer.get("kind")
+                lp_dict = layer.get("params", {})
+                if lk == "grating":
+                    slm_tx_mrad += float(lp_dict.get("tx_mrad", 0.0))
+                    slm_ty_mrad += float(lp_dict.get("ty_mrad", 0.0))
+                elif lk == "lens":
+                    f_slm = float(lp_dict.get("focal_length_mm", 500.0))
+                    if abs(f_slm) >= 1e-3:
+                        slm_diopter += 1.0 / f_slm
+            if to_node.meta.get("geometry_mode") == "reflective":
+                tx = tx + 2.0 * tilt_x_elem + slm_tx_mrad * 1e-3
+                ty = ty + 2.0 * tilt_y_elem + slm_ty_mrad * 1e-3
+            else:
+                tx = tx + tilt_x_elem + slm_tx_mrad * 1e-3
+                ty = ty + tilt_y_elem + slm_ty_mrad * 1e-3
+            if abs(slm_diopter) > 1e-9:
+                cos_theta = max(0.2, abs(math.cos(seg.incidence_angle_rad))) if to_node.meta.get("geometry_mode") == "reflective" else 1.0
+                tx = tx - (cx - dx_elem) * (slm_diopter / cos_theta)
+                ty = ty - (cy - dy_elem) * (slm_diopter * cos_theta)
+                qx = abcd_propagate_q(qx, 1.0, 0.0, -slm_diopter / cos_theta, 1.0)
+                qy = abcd_propagate_q(qy, 1.0, 0.0, -slm_diopter * cos_theta, 1.0)
+        elif to_node.kind == "aperture" and seg_idx < len(segments) - 1:
             tx = tx + tilt_x_elem
             ty = ty + tilt_y_elem
-
     target_wx = wx_list[-1]
     target_wy = wy_list[-1]
     radial_offset = math.hypot(cx, cy)
-    # Within aperture if beam center + 1*w stays inside detector radius
     within_ap = (radial_offset + max(target_wx, target_wy)) <= last_ap_r
 
     return PerturbedTraceResult(
@@ -181,8 +267,17 @@ def _trace_perturbed_trial(
         target_wy_mm=float(target_wy),
         target_aperture_mm=float(last_ap_r),
         within_aperture=bool(within_ap),
+        stage_cx_mm=stage_cx,
+        stage_cy_mm=stage_cy,
+        chain_segments=segments,
+        stage_node_ids=stage_node_ids,
+        stage_wx_mm=stage_wx_mm,
+        stage_wy_mm=stage_wy_mm,
+        stage_tx_rad=stage_tx_rad,
+        stage_ty_rad=stage_ty_rad,
+        final_qx=complex(qx),
+        final_qy=complex(qy),
     )
-
 
 def analyze_workbench_tolerance(
     assembly: OpticalBenchAssembly,
@@ -192,7 +287,8 @@ def analyze_workbench_tolerance(
     sample_points_per_segment: int = 12,
 ) -> dict[str, Any]:
     """Run deterministic bias, 1-sigma Tornado sensitivity ranking, and Monte Carlo spot diagram."""
-    segments = assembly.trace_optical_axis()
+    has_laser = any(n.kind == "laser" for n in assembly.nodes.values())
+    segments = assembly.trace_optical_axis() if has_laser else []
     if not segments:
         return {
             "has_beam": False,
@@ -204,15 +300,14 @@ def analyze_workbench_tolerance(
             "envelope_3sigma": [],
         }
 
-    target_node_id = segments[-1].to_node_id
+    chain = _extract_branch_chain(segments)
+    target_node_id = chain[-1].to_node_id
     clean_specs = {nid: normalize_error_spec(error_specs.get(nid)) for nid in assembly.nodes}
 
-    # 1. Nominal & deterministic biased trace
-    nom_res = _trace_perturbed_trial(assembly, {}, sample_points_per_segment=sample_points_per_segment)
-    det_res = _trace_perturbed_trial(assembly, clean_specs, sample_points_per_segment=sample_points_per_segment)
+    nom_res = _trace_perturbed_trial(assembly, {}, sample_points_per_segment=sample_points_per_segment, target_node_id=target_node_id)
+    det_res = _trace_perturbed_trial(assembly, clean_specs, sample_points_per_segment=sample_points_per_segment, target_node_id=target_node_id)
 
-    # 2. First-order Tornado Sensitivity Ranking per active optical node
-    active_ids = [segments[0].from_node_id] + [s.to_node_id for s in segments]
+    active_ids = list(dict.fromkeys([chain[0].from_node_id] + [s.to_node_id for s in chain]))
     tornado: list[dict[str, Any]] = []
     for nid in active_ids:
         node = assembly.nodes[nid]
@@ -226,7 +321,7 @@ def analyze_workbench_tolerance(
                 return 0.0, 0.0
             perts = {k: dict(v) for k, v in clean_specs.items()}
             perts[nid][key] = perts[nid].get(key, 0.0) + val
-            r = _trace_perturbed_trial(assembly, perts, sample_points_per_segment=2)
+            r = _trace_perturbed_trial(assembly, perts, sample_points_per_segment=2, target_node_id=target_node_id)
             dr = math.hypot(r.target_cx_mm - det_res.target_cx_mm, r.target_cy_mm - det_res.target_cy_mm)
             dw = abs(0.5 * (r.target_wx_mm + r.target_wy_mm) - 0.5 * (det_res.target_wx_mm + det_res.target_wy_mm))
             return dr, dw
@@ -282,7 +377,7 @@ def analyze_workbench_tolerance(
                 "tilt_y_mrad": spec["tilt_y_mrad"] + (float(rng.normal(0.0, ts)) if ts > 0 else 0.0),
                 "focal_rel": float(rng.normal(0.0, fs)) if fs > 0 else 0.0,
             }
-        res = _trace_perturbed_trial(assembly, trial_perts, sample_points_per_segment=sample_points_per_segment)
+        res = _trace_perturbed_trial(assembly, trial_perts, sample_points_per_segment=sample_points_per_segment, target_node_id=target_node_id)
         spots_x.append(round(res.target_cx_mm, 5))
         spots_y.append(round(res.target_cy_mm, 5))
         spots_w.append(round(0.5 * (res.target_wx_mm + res.target_wy_mm), 5))
@@ -307,14 +402,14 @@ def analyze_workbench_tolerance(
     # Build cumulative z -> world (x, y) lookup from nominal segments
     seg_starts: list[tuple[float, float, np.ndarray, np.ndarray]] = []
     zc = 0.0
-    for s in segments:
+    for s in chain:
         seg_starts.append((zc, zc + s.length_mm, s.start_mm, s.direction))
         zc += s.length_mm
 
     for idx, z_val in enumerate(nom_res.z_samples_mm):
         zf = float(z_val)
-        pos_w = segments[-1].end_mm
-        dir_w = segments[-1].direction
+        pos_w = chain[-1].end_mm
+        dir_w = chain[-1].direction
         for z0, z1, p0, d0 in seg_starts:
             if zf <= z1 + 1e-6:
                 pos_w = p0 + max(0.0, zf - z0) * d0

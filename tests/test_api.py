@@ -55,16 +55,13 @@ def test_cad_solve_and_gaussian_sim_endpoints() -> None:
     assert sim_data["final_state"]["wx_mm"] > 0.0
 
 
-def test_optimize_slm_endpoint() -> None:
-    resp = client.post(
-        "/api/v1/twin/optimize-slm",
-        json={"nx": 96, "ny": 96, "target_mode": "single_spot", "steps": 80, "lr": 0.35},
-    )
+def test_session_diffraction_camera_sim_endpoint() -> None:
+    resp = client.get("/api/v1/session/camera-sim?physics_engine=diffraction&view_mode=custom_fov&custom_fov_mm=0.8&grid_size=64")
     assert resp.status_code == 200
     data = resp.json()
-    assert data["final_strehl"] > data["initial_strehl"]
-    assert data["final_strehl"] > 0.80
-
+    assert data["has_beam"] is True
+    assert data["physics_engine"] == "diffraction"
+    assert data["measured"]["peak_adu"] > 0
 
 def test_registry_bom_and_disabled_constraint() -> None:
     reg_resp = client.get("/api/v1/registry")

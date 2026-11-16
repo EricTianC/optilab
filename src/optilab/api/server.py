@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import gzip
+import base64
 import json
 import math
 from typing import Any, Literal
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
+import numpy as np
 import torch
 
 from optilab import __version__
@@ -17,15 +20,7 @@ from optilab.api.session import (
     build_assembly_from_dicts,
     compute_bom_items,
 )
-from optilab.sim.diffraction import WavefieldGrid
 from optilab.sim.gaussian import propagate_gaussian_workbench
-from optilab.twin.slm_camera import (
-    AlignmentErrorConfig,
-    CameraSensorModel,
-    SLMCameraOptimizer,
-    SLMHardwareModel,
-)
-
 
 app = FastAPI(title="OptiLab CAD & Collaborative Agent API", version=__version__)
 app.add_middleware(
@@ -77,11 +72,14 @@ class PoseModel(BaseModel):
 
 class NodeSpec(BaseModel):
     id: str
-    kind: Literal["laser", "lens", "mirror", "slm", "camera"]
+    kind: Literal["laser", "lens", "mirror", "slm", "camera", "aperture", "beamsplitter"]
     pose: PoseModel = Field(default_factory=PoseModel)
     fixed: bool = False
     params: dict[str, float] = Field(default_factory=dict)
     error_spec: dict[str, float] | None = None
+    geometry_mode: Literal["transmissive", "reflective"] | None = None
+    modulation_mode: Literal["phase", "amplitude"] | None = None
+    phase_layers: list[dict[str, Any]] | None = None
 
 
 class ConstraintSpec(BaseModel):
@@ -128,27 +126,9 @@ class BOMExportRequest(BaseModel):
     grid_pitch_mm: float = 25.0
 
 
-class SLMOptimizeRequest(BaseModel):
-    nx: int = 96
-    ny: int = 96
-    dx_um: float = 25.0
-    wavelength_nm: float = 632.8
-    target_mode: Literal["single_spot", "dual_spot", "vortex"] = "single_spot"
-    bit_depth: int = 8
-    fill_factor: float = 0.92
-    crosstalk_sigma_px: float = 0.45
-    lens_decenter_x_mm: float = 0.4
-    lens_decenter_y_mm: float = -0.3
-    lens_defocus_mm: float = 4.0
-    zernike_coeffs_rad: list[float] = Field(
-        default_factory=lambda: [0.0, 0.0, 0.0, 1.0, 1.4, -0.7, 0.0, 0.5, 0.9]
-    )
-    steps: int = 60
-    lr: float = 0.25
-
-
 class SessionProjectPutRequest(BaseModel):
     version: str = "1.0"
+    workflow_stage: Literal["design", "align", "live"] = "design"
     name: str = "Optical Bench Project"
     bench: dict[str, Any] = Field(
         default_factory=lambda: {
@@ -165,8 +145,60 @@ class SessionProjectPutRequest(BaseModel):
     action_label: str = "update_project"
 
 
+
+class WorkflowStagePatchRequest(BaseModel):
+    stage: Literal["design", "align", "live"]
+
+
+class TriageCompensateRequest(BaseModel):
+    slm_node_id: str | None = None
+    target_node_id: str | None = None
+
+
+
+class HardwareConfigRequest(BaseModel):
+    mode: Literal["twin_sim", "virtual_rig", "external_stream"]
+    rig_seed: int = 2026
+    rig_truth_offsets: dict[str, dict[str, float]] | None = None
+
+
+class ExternalFramePushRequest(BaseModel):
+    width: int
+    height: int
+    bit_depth: int = 8
+    adu_u16_b64: str
+    exposure_ms: float | None = None
+
+
+class CalibrateProbesRequest(BaseModel):
+    slm_node_id: str | None = None
+    camera_node_id: str | None = None
+    infer_node_id: str | None = None
+    probe_tilt_mrad: float = 1.5
+    probe_defocus_diopter: float = 0.0015
+    commit: bool = True
+
+
+class SynthesizeTargetRequest(BaseModel):
+    target_spec: dict[str, Any] = Field(
+        default_factory=lambda: {"kind": "diffraction_limited_spot"}
+    )
+    slm_node_id: str | None = None
+    camera_node_id: str | None = None
+    steps: int = 45
+    lr: float = 0.32
+    grid_size: int = 96
+    commit: bool = True
+
+
+class HumanEscalationRequest(BaseModel):
+    title: str
+    reason: str
+    node_id: str | None = None
+    knob_instruction: str = ""
+    severity: Literal["critical", "warning", "info"] = "critical"
 class SessionNodeAddRequest(BaseModel):
-    kind: Literal["laser", "lens", "mirror", "slm", "camera"]
+    kind: Literal["laser", "lens", "mirror", "slm", "camera", "aperture", "beamsplitter"]
     id: str | None = None
     pose: dict[str, float] | None = None
     fixed: bool = False
@@ -193,6 +225,21 @@ class SessionNodePatchRequest(BaseModel):
     fixed: bool | None = None
     params: dict[str, float] | None = None
     error_spec: dict[str, float] | None = None
+    geometry_mode: Literal["transmissive", "reflective"] | None = None
+    modulation_mode: Literal["phase", "amplitude"] | None = None
+    phase_layers: list[dict[str, Any]] | None = None
+
+
+class SLMSetPhaseRequest(BaseModel):
+    phase: list[list[float]]
+    wrap: bool = True
+    layer_id: str = "custom"
+    replace: bool = True
+    label: str = "set_phase"
+
+
+class SLMSetLayersRequest(BaseModel):
+    layers: list[dict[str, Any]]
 
 
 class SessionConstraintPatchRequest(BaseModel):
@@ -269,63 +316,6 @@ def sim_gaussian(req: GaussianSimRequest) -> dict[str, Any]:
     return result.to_dict()
 
 
-@app.post("/api/v1/twin/optimize-slm")
-def optimize_slm(req: SLMOptimizeRequest) -> dict[str, Any]:
-    grid = WavefieldGrid(
-        nx=req.nx,
-        ny=req.ny,
-        dx_um=req.dx_um,
-        wavelength_nm=req.wavelength_nm,
-    )
-    slm = SLMHardwareModel(
-        nx=req.nx,
-        ny=req.ny,
-        pixel_pitch_um=req.dx_um,
-        bit_depth=req.bit_depth,
-        fill_factor=req.fill_factor,
-        crosstalk_sigma_px=req.crosstalk_sigma_px,
-    )
-    cam = CameraSensorModel(nx=req.nx, ny=req.ny, pixel_pitch_um=req.dx_um)
-    err_cfg = AlignmentErrorConfig(
-        lens_decenter_x_mm=req.lens_decenter_x_mm,
-        lens_decenter_y_mm=req.lens_decenter_y_mm,
-        lens_defocus_mm=req.lens_defocus_mm,
-        zernike_coeffs_rad=req.zernike_coeffs_rad,
-    )
-    opt = SLMCameraOptimizer(grid=grid, slm=slm, camera=cam, error_config=err_cfg)
-
-    ideal = opt.ideal_reference_intensity()
-    ideal_peak = float(torch.max(ideal).item())
-    if req.target_mode == "single_spot":
-        target = ideal
-    elif req.target_mode == "dual_spot":
-        w_spot = 0.068
-        r1 = (grid.X + 0.25) ** 2 + grid.Y ** 2
-        r2 = (grid.X - 0.25) ** 2 + grid.Y ** 2
-        target = 0.5 * ideal_peak * (torch.exp(-2.0 * r1 / (w_spot ** 2)) + torch.exp(-2.0 * r2 / (w_spot ** 2)))
-    else:
-        r2 = grid.X ** 2 + grid.Y ** 2
-        w_v = 0.12
-        ring = (2.0 * r2 / (w_v ** 2)) * torch.exp(-2.0 * r2 / (w_v ** 2))
-        target = ideal_peak * (ring / (torch.max(ring) + 1e-30))
-
-    res = opt.optimize_wavefront_compensation(
-        target_intensity=target,
-        steps=req.steps,
-        lr=req.lr,
-    )
-    payload = res.to_dict()
-    payload["target_mode"] = req.target_mode
-    stride = max(1, req.nx // 64)
-    payload["heatmaps"] = {
-        "initial_intensity": res.initial_intensity[::stride, ::stride].tolist(),
-        "final_intensity": res.final_intensity[::stride, ::stride].tolist(),
-        "ideal_intensity": res.ideal_intensity[::stride, ::stride].tolist(),
-        "optimized_phase_rad": res.optimized_phase_rad[::stride, ::stride].tolist(),
-    }
-    return payload
-
-
 # ----------------------------------------------------------------------
 # Collaborative Shared Session & Real-time WebSocket Sync
 # ----------------------------------------------------------------------
@@ -400,15 +390,26 @@ async def put_session_project(req: SessionProjectPutRequest) -> dict[str, Any]:
         snap = session.replace_project(
             {
                 "version": req.version,
+                "workflow_stage": req.workflow_stage,
                 "name": req.name,
                 "bench": req.bench,
-                "nodes": [n.model_dump() for n in req.nodes],
-                "constraints": [c.model_dump() for c in req.constraints],
+                "nodes": [n.model_dump(exclude_none=True) for n in req.nodes],
+                "constraints": [c.model_dump(exclude_none=True) for c in req.constraints],
             },
             record_history=req.record_history,
             action_label=req.action_label,
         )
     except (KeyError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    await ws_hub.broadcast(snap)
+    return snap
+
+
+@app.patch("/api/v1/session/stage")
+async def patch_session_stage(req: WorkflowStagePatchRequest) -> dict[str, Any]:
+    try:
+        snap = session.set_workflow_stage(req.stage)
+    except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     await ws_hub.broadcast(snap)
     return snap
@@ -440,6 +441,9 @@ async def session_patch_node(node_id: str, req: SessionNodePatchRequest) -> dict
             fixed=req.fixed,
             params=req.params,
             error_spec=req.error_spec,
+            geometry_mode=req.geometry_mode,
+            modulation_mode=req.modulation_mode,
+            phase_layers=req.phase_layers,
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -479,6 +483,7 @@ async def session_patch_constraint(
             enabled=req.enabled,
             distance_mm=req.distance_mm,
             bend_angle_deg=req.bend_angle_deg,
+            clear_bend_angle=("bend_angle_deg" in req.model_fields_set and req.bend_angle_deg is None),
             weight=req.weight,
         )
     except KeyError as exc:
@@ -522,15 +527,340 @@ def session_evaluate(target_node_id: str | None = None) -> dict[str, Any]:
 
 
 
+@app.get("/api/v1/session/triage")
+def session_triage(target_node_id: str | None = None) -> dict[str, Any]:
+    try:
+        return session.run_alignment_triage(target_node_id=target_node_id)
+    except (KeyError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/v1/session/triage/compensate")
+async def session_triage_compensate(req: TriageCompensateRequest | None = None) -> dict[str, Any]:
+    try:
+        snap = session.apply_slm_triage_compensation(
+            slm_node_id=req.slm_node_id if req else None,
+            target_node_id=req.target_node_id if req else None,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    await ws_hub.broadcast(snap)
+    return snap
+
+
 @app.get("/api/v1/session/tolerance")
 def session_tolerance(num_trials: int = 200, seed: int = 42) -> dict[str, Any]:
     return session.analyze_tolerance(num_trials=num_trials, seed=seed)
 
 
 @app.get("/api/v1/session/camera-sim")
-def session_camera_sim(grid_size: int = 80, seed: int = 42) -> dict[str, Any]:
-    return session.simulate_camera_frame(grid_size=grid_size, seed=seed)
+def session_camera_sim(
+    grid_size: int = 80,
+    seed: int = 42,
+    view_mode: Literal["auto_roi", "full_sensor", "pixel_1to1", "custom_fov", "woi"] = "auto_roi",
+    custom_fov_mm: float | None = None,
+    roi_cx_mm: float = 0.0,
+    roi_cy_mm: float = 0.0,
+    physics_engine: Literal["gaussian", "diffraction"] = "gaussian",
+    target_node_id: str | None = None,
+    woi_x0_mm: float | None = None,
+    woi_y0_mm: float | None = None,
+    woi_x1_mm: float | None = None,
+    woi_y1_mm: float | None = None,
+    downsample: int = 1,
+    include_overview: bool = False,
+) -> dict[str, Any]:
+    woi_rect = (
+        (woi_x0_mm, woi_y0_mm, woi_x1_mm, woi_y1_mm)
+        if (woi_x0_mm is not None and woi_y0_mm is not None and woi_x1_mm is not None and woi_y1_mm is not None)
+        else None
+    )
+    try:
+        return session.simulate_camera_frame(
+            grid_size=grid_size,
+            seed=seed,
+            view_mode=view_mode,
+            custom_fov_mm=custom_fov_mm,
+            roi_cx_mm=roi_cx_mm,
+            roi_cy_mm=roi_cy_mm,
+            physics_engine=physics_engine,
+            target_node_id=target_node_id,
+            woi_rect_mm=woi_rect,
+            downsample=downsample,
+            include_overview=include_overview,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+
+@app.get("/api/v1/session/camera-sim/raw/{frame_id}")
+def session_camera_raw(frame_id: str) -> Response:
+    try:
+        arr, bit_depth = session.get_cached_camera_frame(frame_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    ny, nx = arr.shape
+    max_adu = (1 << bit_depth) - 1
+    gz = gzip.compress(arr.astype("<u2").tobytes(), compresslevel=1)
+    return Response(
+        content=gz,
+        media_type="application/octet-stream",
+        headers={
+            "Content-Encoding": "gzip",
+            "X-Grid-Nx": str(nx),
+            "X-Grid-Ny": str(ny),
+            "X-Max-Adu": str(max_adu),
+        },
+    )
+
+
+@app.get("/api/v1/session/camera-sim/frame/{frame_id}.png")
+def session_camera_png(frame_id: str) -> Response:
+    from optilab.devices.slm import encode_grayscale_png
+
+    try:
+        arr, bit_depth = session.get_cached_camera_frame(frame_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    png_bytes = encode_grayscale_png(arr, bit_depth=bit_depth)
+    return Response(
+        content=png_bytes,
+        media_type="image/png",
+        headers={"Content-Disposition": f'attachment; filename="camera_{frame_id}.png"'},
+    )
+@app.get("/api/v1/session/slm/{node_id}/preview")
+def session_slm_preview(node_id: str, nx: int = 128, ny: int = 128) -> dict[str, Any]:
+    try:
+        return session.synthesize_slm_preview(node_id, nx=nx, ny=ny)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/v1/session/slm/{node_id}/set-phase")
+async def session_slm_set_phase(node_id: str, req: SLMSetPhaseRequest) -> dict[str, Any]:
+    try:
+        slm = session.get_slm(node_id)
+        slm.set_phase(
+            req.phase,
+            wrap=req.wrap,
+            layer_id=req.layer_id,
+            replace=req.replace,
+            label=req.label,
+        )
+        snap = session.get_snapshot()
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    await ws_hub.broadcast(snap)
+    return snap
+
+
+@app.put("/api/v1/session/slm/{node_id}/layers")
+async def session_slm_set_layers(node_id: str, req: SLMSetLayersRequest) -> dict[str, Any]:
+    try:
+        snap = session.set_slm_layers(node_id, req.layers)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    await ws_hub.broadcast(snap)
+    return snap
+
+
+@app.get("/api/v1/session/slm/{node_id}/export.png")
+def session_slm_export_png(
+    node_id: str, width: int | None = None, height: int | None = None
+) -> Response:
+    try:
+        png_bytes = session.export_slm_png(node_id, width=width, height=height)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return Response(
+        content=png_bytes,
+        media_type="image/png",
+        headers={"Content-Disposition": f'attachment; filename="{node_id}.png"'},
+    )
+
+
+
+@app.get("/api/v1/hardware/status")
+def hardware_status() -> dict[str, Any]:
+    return session.get_hardware_status()
+
+
+@app.post("/api/v1/hardware/config")
+async def hardware_config(req: HardwareConfigRequest) -> dict[str, Any]:
+    try:
+        snap = session.configure_hardware_bridge(
+            mode=req.mode,
+            rig_seed=req.rig_seed,
+            rig_truth_offsets=req.rig_truth_offsets,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    await ws_hub.broadcast(snap)
+    return snap
+
+
+@app.get("/api/v1/hardware/capture")
+def hardware_capture(
+    grid_size: int = 80,
+    seed: int = 42,
+    view_mode: Literal["auto_roi", "full_sensor", "pixel_1to1", "custom_fov", "woi"] = "auto_roi",
+    custom_fov_mm: float | None = None,
+    roi_cx_mm: float = 0.0,
+    roi_cy_mm: float = 0.0,
+    physics_engine: Literal["gaussian", "diffraction"] = "gaussian",
+    target_node_id: str | None = None,
+    woi_x0_mm: float | None = None,
+    woi_y0_mm: float | None = None,
+    woi_x1_mm: float | None = None,
+    woi_y1_mm: float | None = None,
+    downsample: int = 1,
+    include_overview: bool = False,
+) -> dict[str, Any]:
+    woi_rect = (
+        (woi_x0_mm, woi_y0_mm, woi_x1_mm, woi_y1_mm)
+        if (woi_x0_mm is not None and woi_y0_mm is not None and woi_x1_mm is not None and woi_y1_mm is not None)
+        else None
+    )
+    try:
+        return session.capture_hardware_frame(
+            grid_size=grid_size,
+            seed=seed,
+            view_mode=view_mode,
+            custom_fov_mm=custom_fov_mm,
+            roi_cx_mm=roi_cx_mm,
+            roi_cy_mm=roi_cy_mm,
+            physics_engine=physics_engine,
+            target_node_id=target_node_id,
+            woi_rect_mm=woi_rect,
+            downsample=downsample,
+            include_overview=include_overview,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/v1/hardware/slm/{node_id}/active-pattern")
+def hardware_slm_active_pattern(node_id: str, nx: int = 128, ny: int = 128) -> dict[str, Any]:
+    try:
+        return session.get_active_slm_pattern(node_id, nx=nx, ny=ny)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/v1/hardware/camera/{node_id}/push-frame")
+async def hardware_camera_push_frame(node_id: str, req: ExternalFramePushRequest) -> dict[str, Any]:
+    if req.width < 8 or req.height < 8 or req.width > 8192 or req.height > 8192:
+        raise HTTPException(status_code=400, detail="Frame dimensions must be within [8, 8192].")
+    try:
+        raw_bytes = base64.b64decode(req.adu_u16_b64, validate=True)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid base64 payload: {exc}") from exc
+    expected_bytes = req.width * req.height * 2
+    if len(raw_bytes) != expected_bytes:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Expected {expected_bytes} bytes for {req.width}x{req.height} uint16, got {len(raw_bytes)}.",
+        )
+    arr = np.frombuffer(raw_bytes, dtype="<u2").reshape((req.height, req.width))
+    try:
+        snap = session.push_external_camera_frame(
+            camera_node_id=node_id,
+            adu_u16=arr,
+            bit_depth=req.bit_depth,
+            exposure_ms=req.exposure_ms,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    await ws_hub.broadcast(snap)
+    return snap
+
+
+@app.post("/api/v1/session/calibrate-probes")
+async def session_calibrate_probes(req: CalibrateProbesRequest | None = None) -> dict[str, Any]:
+    body = req or CalibrateProbesRequest()
+    try:
+        res = session.calibrate_as_built_from_probes(
+            slm_node_id=body.slm_node_id,
+            camera_node_id=body.camera_node_id,
+            infer_node_id=body.infer_node_id,
+            probe_tilt_mrad=body.probe_tilt_mrad,
+            probe_defocus_diopter=body.probe_defocus_diopter,
+            commit=body.commit,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if res.get("snapshot"):
+        await ws_hub.broadcast(res["snapshot"])
+    return res
+
+
+@app.post("/api/v1/session/synthesize-target")
+async def session_synthesize_target(req: SynthesizeTargetRequest | None = None) -> dict[str, Any]:
+    body = req or SynthesizeTargetRequest()
+    try:
+        res = session.synthesize_slm_for_target(
+            target_spec=body.target_spec,
+            slm_node_id=body.slm_node_id,
+            camera_node_id=body.camera_node_id,
+            steps=body.steps,
+            lr=body.lr,
+            grid_size=body.grid_size,
+            commit=body.commit,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if res.get("snapshot"):
+        await ws_hub.broadcast(res["snapshot"])
+    return res
+
+
+@app.post("/api/v1/session/escalation")
+async def session_post_escalation(req: HumanEscalationRequest) -> dict[str, Any]:
+    try:
+        snap = session.post_human_escalation(
+            title=req.title,
+            reason=req.reason,
+            node_id=req.node_id,
+            knob_instruction=req.knob_instruction,
+            severity=req.severity,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    await ws_hub.broadcast(snap)
+    return snap
+
+
+@app.delete("/api/v1/session/escalation")
+async def session_clear_escalation() -> dict[str, Any]:
+    snap = session.clear_human_escalation()
+    await ws_hub.broadcast(snap)
+    return snap
 @app.websocket("/api/v1/session/ws")
 async def session_websocket(ws: WebSocket) -> None:
     await ws_hub.connect(ws)
@@ -589,6 +919,9 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "fixed": {"type": "boolean"},
                 "params": {"type": "object"},
                 "error_spec": {"type": "object"},
+                "geometry_mode": {"type": "string", "enum": ["transmissive", "reflective"]},
+                "modulation_mode": {"type": "string", "enum": ["phase", "amplitude"]},
+                "phase_layers": {"type": "array"},
             },
         },
     },
@@ -668,12 +1001,59 @@ MCP_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "simulate_camera_frame",
-        "description": "Simulate 2D camera sensor ADU frame (shot noise, readout noise, ADC saturation, pixel sampling) and return measurement bias metrics.",
+        "description": "Simulate 2D camera sensor ADU frame in 'auto_roi', 'full_sensor', or 'custom_fov' mode.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "grid_size": {"type": "integer"},
                 "seed": {"type": "integer"},
+                "view_mode": {"type": "string", "enum": ["auto_roi", "full_sensor", "pixel_1to1", "custom_fov"]},
+                "custom_fov_mm": {"type": "number"},
+                "roi_cx_mm": {"type": "number"},
+                "roi_cy_mm": {"type": "number"},
+                "physics_engine": {"type": "string", "enum": ["gaussian", "diffraction"]},
+                "target_node_id": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "slm_get_preview",
+        "description": "Synthesize and return current SLM phase/amplitude pattern, slice, and effective tilt/focal power.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["node_id"],
+            "properties": {
+                "node_id": {"type": "string"},
+                "nx": {"type": "integer"},
+                "ny": {"type": "integer"},
+            },
+        },
+    },
+    {
+        "name": "slm_set_phase",
+        "description": "Programmatically load a 2D phase array directly onto an SLM (equivalent to slm.set_phase()) and sync UI.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["node_id", "phase"],
+            "properties": {
+                "node_id": {"type": "string"},
+                "phase": {"type": "array"},
+                "wrap": {"type": "boolean"},
+                "layer_id": {"type": "string"},
+                "replace": {"type": "boolean"},
+                "label": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "slm_set_layers",
+        "description": "Replace the SLM PhaseLayer stack (grating, lens, vortex, zernike, custom) and recompute beam.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["node_id", "layers"],
+            "properties": {
+                "node_id": {"type": "string"},
+                "layers": {"type": "array"},
             },
         },
     },
@@ -722,6 +1102,116 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "required": ["project_id"],
             "properties": {"project_id": {"type": "string"}},
         },
+    },
+    {
+        "name": "set_workflow_stage",
+        "description": "Switch the non-destructive Lightroom-style workflow stage ('design' | 'align' | 'live'). Outside 'design', nominal CAD poses and constraints are frozen.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["stage"],
+            "properties": {
+                "stage": {"type": "string", "enum": ["design", "align", "live"]},
+            },
+        },
+    },
+    {
+        "name": "get_alignment_triage",
+        "description": "Compute physical alignment triage separating human_must_adjust (clipping / out-of-budget), slm_absorbable, twin_absorbable, and benign components.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target_node_id": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "apply_slm_alignment_compensation",
+        "description": "Apply closed-form grating/lens phase layers onto the active SLM to absorb residual beam decenter and defocus within Nyquist blaze budget.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "slm_node_id": {"type": "string"},
+                "target_node_id": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "configure_hardware_bridge",
+        "description": "Configure live hardware stream mode: 'twin_sim', 'virtual_rig' (hidden ground-truth offsets), or 'external_stream' (HTTP camera frames).",
+        "inputSchema": {
+            "type": "object",
+            "required": ["mode"],
+            "properties": {
+                "mode": {"type": "string", "enum": ["twin_sim", "virtual_rig", "external_stream"]},
+                "rig_seed": {"type": "integer"},
+                "rig_truth_offsets": {"type": "object"},
+            },
+        },
+    },
+    {
+        "name": "capture_hardware_frame",
+        "description": "Capture a 2D camera frame from the configured hardware bridge (twin_sim, virtual_rig, or external_stream).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "grid_size": {"type": "integer"},
+                "view_mode": {"type": "string", "enum": ["auto_roi", "full_sensor", "pixel_1to1", "custom_fov", "woi"]},
+                "physics_engine": {"type": "string", "enum": ["gaussian", "diffraction"]},
+                "target_node_id": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "calibrate_as_built_from_probes",
+        "description": "Run a 5-frame SLM-Cam probe sweep to invert empirical Jacobian and as-built static offsets (dx_mm, dy_mm, dz_mm) into error_spec.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "slm_node_id": {"type": "string"},
+                "camera_node_id": {"type": "string"},
+                "infer_node_id": {"type": "string"},
+                "probe_tilt_mrad": {"type": "number"},
+                "probe_defocus_diopter": {"type": "number"},
+                "commit": {"type": "boolean"},
+            },
+        },
+    },
+    {
+        "name": "synthesize_slm_for_target",
+        "description": "Optimize SLM phase pattern on the calibrated as-built bench twin for a target intensity (diffraction_limited_spot, spot_array, top_hat, vortex_ring).",
+        "inputSchema": {
+            "type": "object",
+            "required": ["target_spec"],
+            "properties": {
+                "target_spec": {"type": "object"},
+                "slm_node_id": {"type": "string"},
+                "camera_node_id": {"type": "string"},
+                "steps": {"type": "integer"},
+                "lr": {"type": "number"},
+                "grid_size": {"type": "integer"},
+                "commit": {"type": "boolean"},
+            },
+        },
+    },
+    {
+        "name": "request_human_intervention",
+        "description": "Raise an explicit human-in-the-loop alignment escalation banner in the UI with physical knob instructions.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["title", "reason"],
+            "properties": {
+                "title": {"type": "string"},
+                "reason": {"type": "string"},
+                "node_id": {"type": "string"},
+                "knob_instruction": {"type": "string"},
+                "severity": {"type": "string", "enum": ["critical", "warning", "info"]},
+            },
+        },
+    },
+    {
+        "name": "clear_human_intervention",
+        "description": "Clear the active human-in-the-loop alignment escalation banner.",
+        "inputSchema": {"type": "object", "properties": {}},
     },
 ]
 
@@ -781,6 +1271,9 @@ async def mcp_endpoint(req: MCPRequest) -> dict[str, Any]:
                 fixed=args.get("fixed"),
                 params=args.get("params"),
                 error_spec=args.get("error_spec"),
+                geometry_mode=args.get("geometry_mode"),
+                modulation_mode=args.get("modulation_mode"),
+                phase_layers=args.get("phase_layers"),
             )
             mutated = True
         elif tool_name == "remove_component":
@@ -812,7 +1305,33 @@ async def mcp_endpoint(req: MCPRequest) -> dict[str, Any]:
             data = session.simulate_camera_frame(
                 grid_size=int(args.get("grid_size", 80)),
                 seed=int(args.get("seed", 42)),
+                view_mode=str(args.get("view_mode", "auto_roi")),
+                custom_fov_mm=args.get("custom_fov_mm"),
+                roi_cx_mm=float(args.get("roi_cx_mm", 0.0)),
+                roi_cy_mm=float(args.get("roi_cy_mm", 0.0)),
+                physics_engine=str(args.get("physics_engine", "gaussian")),
+                target_node_id=args.get("target_node_id"),
             )
+        elif tool_name == "slm_get_preview":
+            data = session.synthesize_slm_preview(
+                node_id=args["node_id"],
+                nx=int(args.get("nx", 128)),
+                ny=int(args.get("ny", 128)),
+            )
+        elif tool_name == "slm_set_phase":
+            slm = session.get_slm(args["node_id"])
+            slm.set_phase(
+                args["phase"],
+                wrap=bool(args.get("wrap", True)),
+                layer_id=str(args.get("layer_id", "custom")),
+                replace=bool(args.get("replace", True)),
+                label=str(args.get("label", "mcp_set_phase")),
+            )
+            data = session.get_snapshot()
+            mutated = True
+        elif tool_name == "slm_set_layers":
+            data = session.set_slm_layers(args["node_id"], args["layers"])
+            mutated = True
         elif tool_name == "undo":
             data = session.undo()
             mutated = True
@@ -834,9 +1353,67 @@ async def mcp_endpoint(req: MCPRequest) -> dict[str, Any]:
         elif tool_name == "open_project":
             data = session.open_project(project_id=args["project_id"])
             mutated = True
+        elif tool_name == "set_workflow_stage":
+            data = session.set_workflow_stage(stage=args["stage"])
+            mutated = True
+        elif tool_name == "get_alignment_triage":
+            data = session.run_alignment_triage(target_node_id=args.get("target_node_id"))
+        elif tool_name == "apply_slm_alignment_compensation":
+            data = session.apply_slm_triage_compensation(
+                slm_node_id=args.get("slm_node_id"),
+                target_node_id=args.get("target_node_id"),
+            )
+            mutated = True
+        elif tool_name == "configure_hardware_bridge":
+            data = session.configure_hardware_bridge(
+                mode=args["mode"],
+                rig_seed=int(args.get("rig_seed", 2026)),
+                rig_truth_offsets=args.get("rig_truth_offsets"),
+            )
+            mutated = True
+        elif tool_name == "capture_hardware_frame":
+            data = session.capture_hardware_frame(
+                grid_size=int(args.get("grid_size", 80)),
+                view_mode=str(args.get("view_mode", "auto_roi")),
+                physics_engine=str(args.get("physics_engine", "gaussian")),
+                target_node_id=args.get("target_node_id"),
+            )
+        elif tool_name == "calibrate_as_built_from_probes":
+            data = session.calibrate_as_built_from_probes(
+                slm_node_id=args.get("slm_node_id"),
+                camera_node_id=args.get("camera_node_id"),
+                infer_node_id=args.get("infer_node_id"),
+                probe_tilt_mrad=float(args.get("probe_tilt_mrad", 1.5)),
+                probe_defocus_diopter=float(args.get("probe_defocus_diopter", 0.0015)),
+                commit=bool(args.get("commit", True)),
+            )
+            mutated = True
+        elif tool_name == "synthesize_slm_for_target":
+            data = session.synthesize_slm_for_target(
+                target_spec=args.get("target_spec") or {"kind": "diffraction_limited_spot"},
+                slm_node_id=args.get("slm_node_id"),
+                camera_node_id=args.get("camera_node_id"),
+                steps=int(args.get("steps", 45)),
+                lr=float(args.get("lr", 0.32)),
+                grid_size=int(args.get("grid_size", 96)),
+                commit=bool(args.get("commit", True)),
+            )
+            mutated = True
+        elif tool_name == "request_human_intervention":
+            data = session.post_human_escalation(
+                title=args["title"],
+                reason=args["reason"],
+                node_id=args.get("node_id"),
+                knob_instruction=args.get("knob_instruction", ""),
+                severity=args.get("severity", "critical"),
+            )
+            mutated = True
+        elif tool_name == "clear_human_intervention":
+            data = session.clear_human_escalation()
+            mutated = True
         else:
             return err(-32602, f"Unknown tool '{tool_name}'.")
-    except (KeyError, ValueError) as exc:
+    except (KeyError, ValueError, RuntimeError) as exc:
         return ok(
             {
                 "isError": True,
@@ -845,6 +1422,6 @@ async def mcp_endpoint(req: MCPRequest) -> dict[str, Any]:
         )
 
     if mutated and isinstance(data, dict):
-        await ws_hub.broadcast(data)
-
+        bcast = data.get("snapshot") if isinstance(data.get("snapshot"), dict) else data
+        await ws_hub.broadcast(bcast)
     return ok({"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False)}]})

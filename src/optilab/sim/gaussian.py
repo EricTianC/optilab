@@ -76,6 +76,7 @@ class GaussianBeamState:
     m2_y: float = 1.0
     gouy_phase_rad: float = 0.0
     power_transmission: float = 1.0
+    power_mw: float = 10.0
 
     @property
     def wavelength_mm(self) -> float:
@@ -128,6 +129,7 @@ class GaussianBeamState:
             "rayleigh_y_mm": float(self.rayleigh_y_mm),
             "gouy_phase_rad": float(self.gouy_phase_rad),
             "power_transmission": float(self.power_transmission),
+            "power_mw": round(float(self.power_mw), 5),
         }
 
 
@@ -143,7 +145,7 @@ class BeamSamplePoint:
     ry_mm: float | None
     gouy_phase_rad: float
     power_transmission: float
-
+    branch_id: str = "main"
 
 @dataclass
 class ComponentBeamReport:
@@ -181,10 +183,12 @@ class GaussianSimulationResult:
     component_reports: list[ComponentBeamReport]
     final_state: GaussianBeamState
     warnings: list[str] = field(default_factory=list)
+    source_power_mw: float = 10.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "wavelength_nm": float(self.wavelength_nm),
+            "source_power_mw": float(self.source_power_mw),
             "segments": [s.to_dict() for s in self.segments],
             "samples": [
                 {
@@ -196,6 +200,7 @@ class GaussianSimulationResult:
                     "ry_mm": s.ry_mm,
                     "gouy_phase_rad": s.gouy_phase_rad,
                     "power_transmission": s.power_transmission,
+                    "branch_id": s.branch_id,
                 }
                 for s in self.samples
             ],
@@ -234,9 +239,12 @@ def propagate_gaussian_workbench(
     if m2 <= 0.0:
         raise ValueError(f"Laser '{laser_id}' m2 must be > 0 (got {m2}).")
     z0_offset = float(laser.params.get("waist_offset_mm", 0.0))
+    source_power_mw = float(laser.params.get("power_mw", 10.0))
+    if source_power_mw <= 0.0:
+        raise ValueError(f"Laser '{laser_id}' power_mw must be > 0 (got {source_power_mw}).")
 
     q_init = complex_q_from_waist(w0, z0_offset, wavelength_mm, m2=m2)
-    curr_state = GaussianBeamState(
+    init_state = GaussianBeamState(
         wavelength_nm=wavelength_nm,
         z_mm=0.0,
         qx=q_init,
@@ -245,18 +253,30 @@ def propagate_gaussian_workbench(
         m2_y=m2,
         gouy_phase_rad=0.0,
         power_transmission=1.0,
+        power_mw=source_power_mw,
     )
 
     samples: list[BeamSamplePoint] = []
     reports: list[ComponentBeamReport] = []
     warnings: list[str] = []
+    outgoing_states: dict[int, GaussianBeamState] = {}
+    last_state = init_state
 
-    for seg in segments:
+    for seg_idx, seg in enumerate(segments):
+        if seg.parent_segment_index is None:
+            curr_state = init_state
+            parent_power = 1.0
+        else:
+            curr_state = outgoing_states[seg.parent_segment_index]
+            parent_power = max(segments[seg.parent_segment_index].branch_power, 1e-12)
+
+        split_factor = seg.branch_power / parent_power if seg.parent_segment_index is not None else seg.branch_power
+        start_power = curr_state.power_transmission * split_factor
+
         n_pts = max(2, sample_points_per_segment)
         s_vals = np.linspace(0.0, seg.length_mm, n_pts)
         for idx, s in enumerate(s_vals):
-            # Avoid duplicate sample at segment boundary except very first segment
-            if idx == 0 and samples:
+            if idx == 0 and seg.parent_segment_index is None and samples:
                 continue
             s_f = float(s)
             qx_s = abcd_propagate_q(curr_state.qx, 1.0, s_f, 0.0, 1.0)
@@ -276,11 +296,11 @@ def propagate_gaussian_workbench(
                     rx_mm=None if math.isinf(rx) else rx,
                     ry_mm=None if math.isinf(ry) else ry,
                     gouy_phase_rad=curr_state.gouy_phase_rad + dg,
-                    power_transmission=curr_state.power_transmission,
+                    power_transmission=start_power,
+                    branch_id=seg.branch_id,
                 )
             )
 
-        # Advance state to end of free-space segment
         qx_end = abcd_propagate_q(curr_state.qx, 1.0, seg.length_mm, 0.0, 1.0)
         qy_end = abcd_propagate_q(curr_state.qy, 1.0, seg.length_mm, 0.0, 1.0)
         dg_seg = 0.5 * (_gouy_delta(curr_state.qx, qx_end) + _gouy_delta(curr_state.qy, qy_end))
@@ -293,21 +313,33 @@ def propagate_gaussian_workbench(
             m2_x=curr_state.m2_x,
             m2_y=curr_state.m2_y,
             gouy_phase_rad=curr_state.gouy_phase_rad + dg_seg,
-            power_transmission=curr_state.power_transmission,
+            power_transmission=start_power,
+            power_mw=source_power_mw * start_power,
         )
 
-        # Apply optical element interaction
         node = assembly.nodes[seg.to_node_id]
         ap_r = float(node.params.get("aperture_radius_mm", 12.7))
         if ap_r <= 0.0:
             raise ValueError(f"Component '{node.id}' aperture_radius_mm must be > 0 (got {ap_r}).")
-        w_eff = max(1e-12, math.sqrt(state_before.wx_mm * state_before.wy_mm))
-        clip_ratio = max(state_before.wx_mm, state_before.wy_mm) / max(ap_r, 1e-12)
-        elem_trans = 1.0 - math.exp(-2.0 * (ap_r ** 2) / (w_eff ** 2))
-        if ap_r < 1.5 * max(state_before.wx_mm, state_before.wy_mm):
+
+        if node.kind == "aperture" and node.meta.get("aperture_shape") == "rectangular":
+            half_wx = 0.5 * max(float(node.params.get("width_mm", 2.0 * ap_r)), 0.1)
+            half_wy = 0.5 * max(float(node.params.get("height_mm", 2.0 * ap_r)), 0.1)
+            tx_ap = math.erf(math.sqrt(2.0) * half_wx / max(state_before.wx_mm, 1e-12))
+            ty_ap = math.erf(math.sqrt(2.0) * half_wy / max(state_before.wy_mm, 1e-12))
+            elem_trans = tx_ap * ty_ap
+            clip_ratio = max(state_before.wx_mm / half_wx, state_before.wy_mm / half_wy)
+            eff_ap = min(half_wx, half_wy)
+        else:
+            w_eff = max(1e-12, math.sqrt(state_before.wx_mm * state_before.wy_mm))
+            clip_ratio = max(state_before.wx_mm, state_before.wy_mm) / max(ap_r, 1e-12)
+            elem_trans = 1.0 - math.exp(-2.0 * (ap_r ** 2) / (w_eff ** 2))
+            eff_ap = ap_r
+
+        if eff_ap < 1.5 * max(state_before.wx_mm, state_before.wy_mm):
             warnings.append(
                 f"Aperture clipping at '{node.id}': w_max={max(state_before.wx_mm, state_before.wy_mm):.3f} mm "
-                f"vs R_ap={ap_r:.3f} mm (T={elem_trans:.4f})."
+                f"vs R_ap={eff_ap:.3f} mm (T={elem_trans:.4f})."
             )
 
         qx_after, qy_after = qx_end, qy_end
@@ -329,6 +361,18 @@ def propagate_gaussian_workbench(
                 fs = f / cos_theta
                 qx_after = abcd_propagate_q(qx_end, 1.0, 0.0, -1.0 / ft, 1.0)
                 qy_after = abcd_propagate_q(qy_end, 1.0, 0.0, -1.0 / fs, 1.0)
+        elif node.kind == "slm":
+            layers = node.meta.get("phase_layers", [])
+            diopter = 0.0
+            for layer in layers:
+                if layer.get("enabled", True) and layer.get("kind") == "lens":
+                    f_slm = float(layer.get("params", {}).get("focal_length_mm", 500.0))
+                    if abs(f_slm) >= 1e-3:
+                        diopter += 1.0 / f_slm
+            if abs(diopter) > 1e-9:
+                cos_theta = max(0.2, abs(math.cos(seg.incidence_angle_rad))) if node.meta.get("geometry_mode") == "reflective" else 1.0
+                qx_after = abcd_propagate_q(qx_end, 1.0, 0.0, -diopter / cos_theta, 1.0)
+                qy_after = abcd_propagate_q(qy_end, 1.0, 0.0, -diopter * cos_theta, 1.0)
 
         state_after = GaussianBeamState(
             wavelength_nm=wavelength_nm,
@@ -339,7 +383,10 @@ def propagate_gaussian_workbench(
             m2_y=state_before.m2_y,
             gouy_phase_rad=state_before.gouy_phase_rad,
             power_transmission=state_before.power_transmission * elem_trans,
+            power_mw=source_power_mw * (state_before.power_transmission * elem_trans),
         )
+        outgoing_states[seg_idx] = state_after
+        last_state = state_after
 
         reports.append(
             ComponentBeamReport(
@@ -348,13 +395,13 @@ def propagate_gaussian_workbench(
                 z_mm=state_after.z_mm,
                 state_before=state_before,
                 state_after=state_after,
-                aperture_radius_mm=ap_r,
+                aperture_radius_mm=eff_ap,
                 clipping_ratio=clip_ratio,
                 element_transmission=elem_trans,
             )
         )
-        curr_state = state_after
 
+    curr_state = last_state
     return GaussianSimulationResult(
         wavelength_nm=wavelength_nm,
         segments=segments,
@@ -362,4 +409,5 @@ def propagate_gaussian_workbench(
         component_reports=reports,
         final_state=curr_state,
         warnings=warnings,
+        source_power_mw=source_power_mw,
     )

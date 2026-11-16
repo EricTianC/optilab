@@ -151,6 +151,14 @@ def test_project_lifecycle_create_rename_open_duplicate_delete() -> None:
     new_pid = c_data["project_id"]
     assert c_data["project"]["name"] == "迈克尔逊干涉仪实验"
     assert len(c_data["project"]["nodes"]) == 0
+    empty_cam = client.get("/api/v1/session/camera-sim?view_mode=full_sensor&grid_size=96")
+    assert empty_cam.status_code == 200
+    assert empty_cam.json()["has_beam"] is False
+    empty_tol = client.get("/api/v1/session/tolerance")
+    assert empty_tol.status_code == 200
+    assert empty_tol.json()["has_beam"] is False
+    empty_put = client.put("/api/v1/session/project", json={"name": "迈克尔逊干涉仪实验", "nodes": [], "constraints": []})
+    assert empty_put.status_code == 200
 
     renamed = client.patch("/api/v1/session/project/rename", json={"name": "马赫曾德尔干涉仪 v2"})
     assert renamed.status_code == 200

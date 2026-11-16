@@ -1,9 +1,11 @@
-export type InstrumentKind = "laser" | "lens" | "camera" | "mirror" | "slm";
+export type InstrumentKind = "laser" | "lens" | "camera" | "mirror" | "slm" | "aperture" | "beamsplitter";
 
-export type InteractionTool = "select" | "connect_coaxial" | "dimension" | "place";
+export type InteractionTool = "select" | "connect_coaxial" | "dimension" | "reflect" | "place";
 export type ViewMode = "2d" | "3d" | "split";
 export type AnalysisTab = "profile" | "table" | "bom" | "tolerance" | "camera";
 export type ProjectTemplateId = "empty" | "laser_lens_camera" | "4f_folded";
+export type WorkflowStage = "design" | "align" | "live";
+export type HardwareMode = "twin_sim" | "virtual_rig" | "external_stream";
 
 export interface SavedProjectSummaryDTO {
   project_id: string;
@@ -30,9 +32,43 @@ export interface ErrorSpecDTO {
   dz_mm?: number;
   tilt_x_mrad?: number;
   tilt_y_mrad?: number;
+  focal_rel?: number;
   pos_std_mm?: number;
   tilt_std_mrad?: number;
   focal_rel_std?: number;
+}
+
+export type SLMGeometryMode = "transmissive" | "reflective";
+export type SLMModulationMode = "phase" | "amplitude";
+export type PhaseLayerKind = "grating" | "lens" | "zernike" | "vortex" | "custom";
+
+export interface PhaseLayerDTO {
+  id: string;
+  kind: PhaseLayerKind;
+  enabled: boolean;
+  params: Record<string, unknown>;
+}
+
+export interface SLMPreviewDTO {
+  nx: number;
+  ny: number;
+  pixel_pitch_um: number;
+  fov_x_mm: number;
+  fov_y_mm: number;
+  bit_depth: number;
+  max_level: number;
+  max_phase_rad: number;
+  modulation_mode: SLMModulationMode;
+  geometry_mode: SLMGeometryMode;
+  effective_tilt_mrad: [number, number];
+  effective_focal_mm: number | null;
+  wrapped_rad: number[][];
+  quantized_levels: number[][];
+  slice_x: {
+    coords_mm: number[];
+    wrapped_rad: number[];
+    unwrapped_rad: number[];
+  };
 }
 
 export interface InstrumentNodeDTO {
@@ -42,6 +78,10 @@ export interface InstrumentNodeDTO {
   fixed: boolean;
   params: Record<string, number>;
   error_spec?: ErrorSpecDTO;
+  geometry_mode?: SLMGeometryMode;
+  modulation_mode?: SLMModulationMode;
+  phase_layers?: PhaseLayerDTO[];
+  aperture_shape?: "circular" | "rectangular";
 }
 
 export interface ToleranceReportDTO {
@@ -84,12 +124,45 @@ export interface ToleranceReportDTO {
   }>;
 }
 
+export type CameraViewMode = "auto_roi" | "full_sensor" | "pixel_1to1" | "custom_fov" | "woi";
+export type CameraPhysicsEngine = "gaussian" | "diffraction";
+
+export interface CameraRawFrame {
+  frameId: string;
+  nx: number;
+  ny: number;
+  maxAdu: number;
+  data: Uint16Array;
+}
+
 export interface CameraPreviewDTO {
   has_beam: boolean;
   target_node_id?: string;
   is_camera?: boolean;
+  view_mode?: CameraViewMode;
+  physics_engine?: CameraPhysicsEngine;
+  warnings?: string[];
+  is_large_frame?: boolean;
+  frame_id?: string;
+  raw_url?: string;
+  png_url?: string;
+  woi?: {
+    x0_mm: number;
+    y0_mm: number;
+    x1_mm: number;
+    y1_mm: number;
+    px0: number;
+    py0: number;
+    px1: number;
+    py1: number;
+    downsample: number;
+  };
   sensor?: {
-    aperture_radius_mm: number;
+    aperture_radius_mm?: number;
+    sensor_width_mm: number;
+    sensor_height_mm: number;
+    sensor_res_x: number;
+    sensor_res_y: number;
     pixel_pitch_um: number;
     effective_pitch_um: number;
     binning: number;
@@ -97,9 +170,21 @@ export interface CameraPreviewDTO {
     max_adu: number;
     exposure_gain: number;
     read_noise_e: number;
+    exposure_ms?: number;
+    quantum_efficiency?: number;
+    nd_od?: number;
+    dark_current_e_per_s?: number;
     full_well_ke: number;
     fov_mm: number;
+    fov_x_mm: number;
+    fov_y_mm: number;
     grid_size: number;
+    grid_nx: number;
+    grid_ny: number;
+    cell_pitch_um: number;
+    cell_pitch_y_um: number;
+    pixels_per_cell: number;
+    is_native_pixel_grid: boolean;
     pixel_stride: number;
   };
   truth?: {
@@ -108,6 +193,9 @@ export interface CameraPreviewDTO {
     wx_mm: number;
     wy_mm: number;
     spot_diameter_px: number;
+    off_sensor?: boolean;
+    incident_power_mw?: number;
+    peak_irradiance_mw_per_mm2?: number;
   };
   measured?: {
     cx_mm: number;
@@ -120,10 +208,15 @@ export interface CameraPreviewDTO {
     is_saturated: boolean;
     under_sampled: boolean;
     snr_db: number;
+    peak_electrons?: number;
+    measured_power_mw?: number;
+    measured_peak_irradiance_mw_per_mm2?: number;
   };
-  image_adu?: number[][];
+  image_adu?: number[][] | null;
+  overview_adu?: number[][] | null;
   slice_x?: {
     coords_mm: number[];
+    coords_y_mm?: number[];
     adu: number[];
     ideal_unclipped_adu: number[];
   };
@@ -185,6 +278,7 @@ export interface BenchSpec {
 
 export interface OpticalProject {
   version: string;
+  workflow_stage?: WorkflowStage;
   name: string;
   bench: BenchSpec;
   nodes: InstrumentNodeDTO[];
@@ -201,6 +295,9 @@ export interface OpticalSegmentDTO {
   direction: [number, number, number];
   length_mm: number;
   incidence_angle_rad: number;
+  branch_id?: string;
+  branch_power?: number;
+  parent_segment_index?: number | null;
 }
 
 export interface BeamSamplePointDTO {
@@ -212,6 +309,7 @@ export interface BeamSamplePointDTO {
   ry_mm: number | null;
   gouy_phase_rad: number;
   power_transmission: number;
+  branch_id?: string;
 }
 
 export interface GaussianComponentReportDTO {
@@ -229,6 +327,7 @@ export interface GaussianComponentReportDTO {
     rayleigh_x_mm: number;
     gouy_phase_rad: number;
     power_transmission: number;
+    power_mw?: number;
   };
 }
 
@@ -242,6 +341,7 @@ export interface ConstraintSolveReportDTO {
   dof_remaining: number;
   conflicting_constraints: string[];
   poses: Record<string, Pose6D>;
+  geometry_frozen?: boolean;
 }
 
 export interface BOMItemDTO {
@@ -254,6 +354,119 @@ export interface BOMItemDTO {
   nearest_hole_index: [number, number];
   nearest_hole_mm: [number, number];
   hole_offset_mm: [number, number];
+}
+
+export interface SurfaceClearanceDTO {
+  node_id: string;
+  kind: InstrumentKind;
+  rx_mm: number;
+  ry_mm: number;
+  wx_mm: number;
+  wy_mm: number;
+  transmission: number;
+  clipping_loss: number;
+}
+
+export interface SLMBudgetDTO {
+  slm_node_id: string;
+  theta_nyq_mrad: number;
+  max_safe_blaze_mrad: number;
+  edge_slope_mrad: number;
+  budget_pct: number;
+  tx_mrad: number;
+  ty_mrad: number;
+  focal_length_mm: number | null;
+}
+
+export interface AlignmentTriageItemDTO {
+  node_id: string;
+  category: "human_must_adjust" | "slm_absorbable" | "twin_absorbable" | "benign";
+  severity: "critical" | "warning" | "info" | "ok";
+  message: string;
+  clipping_loss?: number;
+  target_offset_mm?: number;
+  recommended_knob?: string;
+  recommended_delta?: number;
+  unit?: string;
+  compensation?: {
+    slm_node_id: string;
+    tx_mrad: number;
+    ty_mrad: number;
+    focal_length_mm: number | null;
+    budget_pct: number;
+  };
+}
+
+export interface AlignmentTriageReportDTO {
+  has_beam: boolean;
+  target_node_id: string | null;
+  overall_status: "no_beam" | "action_required" | "compensable" | "ready";
+  summary: {
+    human_must_count: number;
+    slm_absorbable_count: number;
+    twin_absorbable_count: number;
+    benign_count: number;
+  };
+  slm_budget: SLMBudgetDTO | null;
+  surface_clearances: SurfaceClearanceDTO[];
+  items: AlignmentTriageItemDTO[];
+}
+
+export interface HardwareStatusDTO {
+  mode: HardwareMode;
+  rig_seed: number;
+  rig_configured: boolean;
+  slm_phase_revision: number;
+  external_cameras: Record<
+    string,
+    {
+      width: number;
+      height: number;
+      bit_depth: number;
+      frame_seq: number;
+      slm_phase_revision: number;
+      exposure_ms: number | null;
+      updated_at: string;
+    }
+  >;
+}
+
+export interface HumanEscalationDTO {
+  title: string;
+  reason: string;
+  node_id: string | null;
+  knob_instruction: string;
+  severity: "critical" | "warning" | "info";
+  created_at: string;
+}
+
+export interface ProbeCalibrationResultDTO {
+  slm_node_id: string;
+  camera_node_id: string;
+  infer_node_id: string;
+  inferred_offset: Record<string, number>;
+  empirical_jacobian_mm_per_mrad: number[][];
+  residual_before_mm: number;
+  residual_after_mm: number;
+  committed: boolean;
+}
+
+export interface TargetSynthesisResultDTO {
+  slm_node_id: string;
+  target_node_id: string;
+  target_spec: Record<string, unknown>;
+  initial_strehl: number;
+  final_strehl: number;
+  target_pcc: number;
+  uniformity_cv: number | null;
+  verification_measured?: {
+    cx_mm: number;
+    cy_mm: number;
+    wx_mm: number;
+    wy_mm: number;
+    peak_adu: number;
+    snr_db: number;
+  } | null;
 }
 
 export function wavelengthToColor(wavelengthNm: number): string {

@@ -3,11 +3,9 @@ import { AnalysisDrawer } from "./components/AnalysisDrawer";
 import { OpticalBenchCanvas } from "./components/OpticalBenchCanvas";
 import { PropertyManager } from "./components/PropertyManager";
 import { Schematic2DCanvas } from "./components/Schematic2DCanvas";
-import { describeConstraint } from "./domain/commands";
-import { COMPONENT_PALETTE_ORDER, COMPONENT_REGISTRY } from "./domain/registry";
-import type { ProjectTemplateId } from "./domain/types";
+import { WorkflowLeftDock } from "./components/WorkflowLeftDock";
+import type { ProjectTemplateId, WorkflowStage } from "./domain/types";
 import { useOpticalBenchStore } from "./store/useOpticalBenchStore";
-
 const toolBtnStyle = (active: boolean): React.CSSProperties => ({
   padding: "4px 10px",
   borderRadius: 4,
@@ -23,6 +21,7 @@ const toolBtnStyle = (active: boolean): React.CSSProperties => ({
 export default function App() {
   const {
     projectId,
+    workflowStage,
     project,
     savedProjects,
     revision,
@@ -30,18 +29,15 @@ export default function App() {
     redoCount,
     wsConnected,
     activeTool,
-    placingKind,
     viewMode,
-    selectedNodeId,
-    selectedConstraintId,
+    humanEscalation,
     isSolving,
     errorMsg,
     connectSessionWs,
     setTool,
     setViewMode,
-    selectNode,
-    selectConstraint,
-    toggleConstraintEnabled,
+    setWorkflowStage,
+    clearHumanEscalation,
     undo,
     redo,
     createNewProject,
@@ -85,17 +81,19 @@ export default function App() {
         redo();
       } else if (e.key.toLowerCase() === "v") {
         setTool("select");
-      } else if (e.key.toLowerCase() === "w") {
+      } else if (e.key.toLowerCase() === "w" && workflowStage === "design") {
         setTool("connect_coaxial");
-      } else if (e.key.toLowerCase() === "d") {
+      } else if (e.key.toLowerCase() === "d" && workflowStage === "design") {
         setTool("dimension");
+      } else if (e.key.toLowerCase() === "m" && workflowStage === "design") {
+        setTool("reflect");
       } else if (e.key === "Escape") {
         setTool("select");
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [undo, redo, setTool]);
+  }, [undo, redo, setTool, workflowStage]);
 
   const handleExportJson = () => {
     const blob = new Blob([JSON.stringify(project, null, 2)], { type: "application/json" });
@@ -244,17 +242,68 @@ export default function App() {
           </button>
         </div>
 
-        {/* Center: CAD Interaction Tools */}
-        <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
-          <button onClick={() => setTool("select")} style={toolBtnStyle(activeTool === "select")}>
-            选择 (V)
-          </button>
-          <button onClick={() => setTool("connect_coaxial")} style={toolBtnStyle(activeTool === "connect_coaxial")}>
-            共轴连线 (W)
-          </button>
-          <button onClick={() => setTool("dimension")} style={toolBtnStyle(activeTool === "dimension")}>
-            智能尺寸 (D)
-          </button>
+        {/* Center: Lightroom 3-stage capsule switcher + Design-only CAD tools */}
+        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+          <div
+            role="tablist"
+            aria-label="实验工作流阶段"
+            style={{
+              display: "inline-flex",
+              padding: 2,
+              borderRadius: 6,
+              background: "#f1f5f9",
+              border: "1px solid #cbd5e1",
+              gap: 2,
+            }}
+          >
+            {(
+              [
+                ["design", "1. 光路设计"],
+                ["align", "2. 搭建分诊"],
+                ["live", "3. 实机联调"],
+              ] as const
+            ).map(([stage, label]) => {
+              const active = workflowStage === stage;
+              return (
+                <button
+                  key={stage}
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => void setWorkflowStage(stage as WorkflowStage)}
+                  style={{
+                    padding: "4px 10px",
+                    borderRadius: 4,
+                    border: "none",
+                    background: active ? "#0f172a" : "transparent",
+                    color: active ? "#ffffff" : "#475569",
+                    fontWeight: active ? 700 : 500,
+                    fontSize: 11.5,
+                    cursor: "pointer",
+                    whiteSpace: "nowrap",
+                  }}
+                >
+                  {label}
+                </button>
+              );
+            })}
+          </div>
+
+          {workflowStage === "design" && (
+            <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
+              <button onClick={() => setTool("select")} style={toolBtnStyle(activeTool === "select")}>
+                选择 (V)
+              </button>
+              <button onClick={() => setTool("connect_coaxial")} style={toolBtnStyle(activeTool === "connect_coaxial")}>
+                共轴连线 (W)
+              </button>
+              <button onClick={() => setTool("dimension")} style={toolBtnStyle(activeTool === "dimension")}>
+                智能尺寸 (D)
+              </button>
+              <button onClick={() => setTool("reflect")} style={toolBtnStyle(activeTool === "reflect")}>
+                反射折转 (M)
+              </button>
+            </div>
+          )}
         </div>
 
         {/* Right: Compact View Switcher (2D primary + 3D preview) & Solve Action */}
@@ -284,22 +333,24 @@ export default function App() {
               </button>
             ))}
           </div>
-          <button
-            onClick={() => void solveAndSimulate()}
-            disabled={isSolving}
-            style={{
-              padding: "5px 12px",
-              borderRadius: 4,
-              border: "none",
-              background: "#0f172a",
-              color: "#ffffff",
-              fontWeight: 600,
-              fontSize: 11.5,
-              cursor: "pointer",
-            }}
-          >
-            {isSolving ? "求解中..." : "求解 & 仿真"}
-          </button>
+          {workflowStage === "design" && (
+            <button
+              onClick={() => void solveAndSimulate()}
+              disabled={isSolving}
+              style={{
+                padding: "5px 12px",
+                borderRadius: 4,
+                border: "none",
+                background: "#0f172a",
+                color: "#ffffff",
+                fontWeight: 600,
+                fontSize: 11.5,
+                cursor: "pointer",
+              }}
+            >
+              {isSolving ? "求解中..." : "求解 & 仿真"}
+            </button>
+          )}
         </div>
       </header>
 
@@ -309,151 +360,61 @@ export default function App() {
         </div>
       )}
 
-      {/* Middle 3-Column Area */}
-      <div style={{ display: "flex", flex: 1, minHeight: 0 }}>
-        {/* Left Dock: Component Palette + SolidWorks FeatureManager Tree */}
-        <aside
+      {humanEscalation && (
+        <div
+          role="alert"
           style={{
-            width: "clamp(185px, 18vw, 240px)",
-            flexShrink: 0,
-            background: "#ffffff",
-            borderRight: "1px solid #cbd5e1",
+            padding: "7px 14px",
+            background: humanEscalation.severity === "critical" ? "#fef2f2" : "#fffbeb",
+            borderBottom: `1px solid ${humanEscalation.severity === "critical" ? "#fecaca" : "#fde68a"}`,
+            color: humanEscalation.severity === "critical" ? "#991b1b" : "#92400e",
+            fontSize: 12,
             display: "flex",
-            flexDirection: "column",
-            overflowY: "auto",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 12,
           }}
         >
-          {/* Palette */}
-          <div style={{ padding: "8px 10px", borderBottom: "1px solid #e2e8f0" }}>
-            <div
-              style={{
-                fontSize: 11,
-                fontWeight: 700,
-                color: "#475569",
-                marginBottom: 6,
-                textTransform: "uppercase",
-              }}
-            >
-              元件库 · 点击后放置于 2D 平台
-            </div>
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 5 }}>
-              {COMPONENT_PALETTE_ORDER.map((kind) => {
-                const meta = COMPONENT_REGISTRY[kind];
-                const isPlacing = activeTool === "place" && placingKind === kind;
-                return (
-                  <button
-                    key={kind}
-                    onClick={() => setTool("place", kind)}
-                    style={{
-                      padding: "6px 6px",
-                      borderRadius: 4,
-                      border: `1px solid ${isPlacing ? "#2563eb" : "#cbd5e1"}`,
-                      background: isPlacing ? "#eff6ff" : "#f8fafc",
-                      color: isPlacing ? "#1d4ed8" : "#0f172a",
-                      fontSize: 11,
-                      fontWeight: 600,
-                      textAlign: "left",
-                      cursor: "pointer",
-                      display: "flex",
-                      alignItems: "center",
-                      gap: 5,
-                    }}
-                  >
-                    <span
-                      style={{
-                        width: 8,
-                        height: 8,
-                        borderRadius: "50%",
-                        background: meta.accentColor,
-                        flexShrink: 0,
-                      }}
-                    />
-                    <span>{meta.shortTag}</span>
-                  </button>
-                );
-              })}
-            </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <strong>⚠ {humanEscalation.title}</strong>
+            {humanEscalation.knob_instruction && (
+              <code
+                style={{
+                  padding: "1px 6px",
+                  borderRadius: 4,
+                  background: "#ffffff",
+                  border: "1px solid currentColor",
+                  fontWeight: 700,
+                }}
+              >
+                {humanEscalation.knob_instruction}
+              </code>
+            )}
+            <span>{humanEscalation.reason}</span>
           </div>
+          <button
+            type="button"
+            onClick={() => void clearHumanEscalation()}
+            style={{
+              padding: "4px 10px",
+              borderRadius: 4,
+              border: "none",
+              background: humanEscalation.severity === "critical" ? "#b91c1c" : "#d97706",
+              color: "#ffffff",
+              fontSize: 11.5,
+              fontWeight: 700,
+              cursor: "pointer",
+              whiteSpace: "nowrap",
+            }}
+          >
+            已完成人工调整，解除提示
+          </button>
+        </div>
+      )}
 
-          {/* FeatureManager Tree: Nodes */}
-          <div style={{ padding: "8px 10px", borderBottom: "1px solid #e2e8f0" }}>
-            <div style={{ fontSize: 11, fontWeight: 700, color: "#475569", marginBottom: 6 }}>
-              装配体元件 ({project.nodes.length})
-            </div>
-            <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
-              {project.nodes.map((n) => {
-                const isSel = n.id === selectedNodeId;
-                return (
-                  <button
-                    key={n.id}
-                    onClick={() => selectNode(n.id)}
-                    style={{
-                      display: "flex",
-                      justifyContent: "space-between",
-                      alignItems: "center",
-                      padding: "4px 8px",
-                      borderRadius: 4,
-                      border: `1px solid ${isSel ? "#2563eb" : "transparent"}`,
-                      background: isSel ? "#eff6ff" : "transparent",
-                      color: isSel ? "#1d4ed8" : "#0f172a",
-                      fontSize: 11.5,
-                      cursor: "pointer",
-                    }}
-                  >
-                    <span>
-                      <strong>{n.id}</strong>{" "}
-                      <span style={{ color: "#64748b", fontSize: 10.5 }}>({n.kind})</span>
-                    </span>
-                    <span style={{ fontSize: 10.5, color: "#64748b" }}>
-                      {n.fixed ? "固定" : `${n.pose.x.toFixed(0)},${n.pose.y.toFixed(0)}`}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* FeatureManager Tree: Constraints */}
-          <div style={{ padding: "8px 10px", flex: 1 }}>
-            <div style={{ fontSize: 11, fontWeight: 700, color: "#475569", marginBottom: 6 }}>
-              几何配合约束 ({project.constraints.length})
-            </div>
-            <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
-              {project.constraints.map((c) => {
-                const isSel = c.id === selectedConstraintId;
-                return (
-                  <div
-                    key={c.id}
-                    onClick={() => selectConstraint(c.id)}
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      gap: 6,
-                      padding: "4px 6px",
-                      borderRadius: 4,
-                      border: `1px solid ${isSel ? "#2563eb" : "transparent"}`,
-                      background: isSel ? "#eff6ff" : "transparent",
-                      color: c.enabled ? "#0f172a" : "#94a3b8",
-                      fontSize: 11,
-                      cursor: "pointer",
-                      textDecoration: c.enabled ? "none" : "line-through",
-                    }}
-                  >
-                    <input
-                      type="checkbox"
-                      checked={c.enabled}
-                      onClick={(e) => e.stopPropagation()}
-                      onChange={() => toggleConstraintEnabled(c.id)}
-                    />
-                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                      {describeConstraint(c)}
-                    </span>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        </aside>
+      {/* Middle 3-Column Area */}
+      <div style={{ display: "flex", flex: 1, minHeight: 0 }}>
+        <WorkflowLeftDock />
 
         {/* Center Main Viewport (2D Schematic / 3D Assembly / Split View) */}
         <main style={{ flex: 1, minWidth: 200, display: "flex", minHeight: 0 }}>

@@ -1,8 +1,9 @@
 import React, { useEffect, useState } from "react";
 import { describeConstraint } from "../domain/commands";
-import { COMPONENT_REGISTRY } from "../domain/registry";
+import { COMPONENT_REGISTRY, getNodePorts } from "../domain/registry";
+import type { SLMGeometryMode, SLMModulationMode } from "../domain/types";
 import { useOpticalBenchStore } from "../store/useOpticalBenchStore";
-
+import { SLMPhaseModal } from "./SLMPhaseModal";
 const inputStyle: React.CSSProperties = {
   width: "100%",
   minWidth: 0,
@@ -102,27 +103,41 @@ function NumericDraftInput({
 
 export const PropertyManager: React.FC = () => {
   const {
+    workflowStage,
     project,
     selectedNodeId,
     selectedConstraintId,
     solveReport,
+    slmPreviews,
     updateNodePose,
     updateNodeFixed,
     updateNodeParam,
     updateNodeErrorSpec,
+    updateSlmConfig,
     removeComponent,
     updateConstraintDistance,
+    updateConstraintBendAngle,
     toggleConstraintEnabled,
     removeConstraint,
   } = useOpticalBenchStore();
 
+  const isGeometryFrozen = workflowStage !== "design";
   const [show3dPose, setShow3dPose] = useState(false);
   const [showErrorModel, setShowErrorModel] = useState(false);
+  const [showSlmModal, setShowSlmModal] = useState(false);
+
+  useEffect(() => {
+    if (workflowStage !== "design") {
+      setShowErrorModel(true);
+    }
+  }, [workflowStage]);
+
   const selectedNode = project.nodes.find((n) => n.id === selectedNodeId) ?? null;
   const selectedConstraint = project.constraints.find((c) => c.id === selectedConstraintId) ?? null;
 
   return (
-    <aside
+    <>
+      <aside
       style={{
         width: "clamp(195px, 20vw, 260px)",
         flexShrink: 0,
@@ -157,20 +172,22 @@ export const PropertyManager: React.FC = () => {
                 {COMPONENT_REGISTRY[selectedNode.kind].label}
               </div>
             </div>
-            <button
-              onClick={() => removeComponent(selectedNode.id)}
-              style={{
-                padding: "4px 8px",
-                fontSize: 11,
-                borderRadius: 4,
-                border: "1px solid #fecaca",
-                background: "#fef2f2",
-                color: "#dc2626",
-                cursor: "pointer",
-              }}
-            >
-              删除
-            </button>
+            {!isGeometryFrozen && (
+              <button
+                onClick={() => removeComponent(selectedNode.id)}
+                style={{
+                  padding: "4px 8px",
+                  fontSize: 11,
+                  borderRadius: 4,
+                  border: "1px solid #fecaca",
+                  background: "#fef2f2",
+                  color: "#dc2626",
+                  cursor: "pointer",
+                }}
+              >
+                删除
+              </button>
+            )}
           </div>
 
           <label
@@ -189,6 +206,7 @@ export const PropertyManager: React.FC = () => {
             <input
               type="checkbox"
               checked={selectedNode.fixed}
+              disabled={isGeometryFrozen}
               onChange={(e) => updateNodeFixed(selectedNode.id, e.target.checked)}
             />
             <span>固定基准位姿 (Fixed Ground)</span>
@@ -196,7 +214,12 @@ export const PropertyManager: React.FC = () => {
 
           <div>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
-              <span style={{ fontSize: 11, fontWeight: 600, color: "#475569" }}>台面位姿 (2D)</span>
+              <span style={{ fontSize: 11, fontWeight: 600, color: "#475569" }}>
+                台面位姿 (2D){" "}
+                {isGeometryFrozen && (
+                  <span style={{ color: "#b45309", fontSize: 10, fontWeight: 700 }}>· 名义孔位已锁定</span>
+                )}
+              </span>
               <button
                 type="button"
                 onClick={() => setShow3dPose(!show3dPose)}
@@ -219,12 +242,12 @@ export const PropertyManager: React.FC = () => {
                   <NumericDraftInput
                     key={`${selectedNode.id}-${axis}`}
                     ariaLabel={`${selectedNode.id}-${axis}`}
-                    disabled={selectedNode.fixed}
+                    disabled={selectedNode.fixed || isGeometryFrozen}
                     value={Number(selectedNode.pose[axis].toFixed(2))}
                     onCommit={(num) => updateNodePose(selectedNode.id, { [axis]: num })}
                     style={{
                       ...inputStyle,
-                      background: selectedNode.fixed ? "#f1f5f9" : "#ffffff",
+                      background: selectedNode.fixed || isGeometryFrozen ? "#f1f5f9" : "#ffffff",
                     }}
                   />
                 </label>
@@ -234,14 +257,14 @@ export const PropertyManager: React.FC = () => {
                 <NumericDraftInput
                   key={`${selectedNode.id}-rz`}
                   ariaLabel={`${selectedNode.id}-rz`}
-                  disabled={selectedNode.fixed}
+                  disabled={selectedNode.fixed || isGeometryFrozen}
                   value={Number(((selectedNode.pose.rz * 180) / Math.PI).toFixed(2))}
                   onCommit={(deg) =>
                     updateNodePose(selectedNode.id, { rz: (deg * Math.PI) / 180 })
                   }
                   style={{
                     ...inputStyle,
-                    background: selectedNode.fixed ? "#f1f5f9" : "#ffffff",
+                    background: selectedNode.fixed || isGeometryFrozen ? "#f1f5f9" : "#ffffff",
                   }}
                 />
               </label>
@@ -253,12 +276,12 @@ export const PropertyManager: React.FC = () => {
                   <NumericDraftInput
                     key={`${selectedNode.id}-z`}
                     ariaLabel={`${selectedNode.id}-z`}
-                    disabled={selectedNode.fixed}
+                    disabled={selectedNode.fixed || isGeometryFrozen}
                     value={Number(selectedNode.pose.z.toFixed(2))}
                     onCommit={(num) => updateNodePose(selectedNode.id, { z: num })}
                     style={{
                       ...inputStyle,
-                      background: selectedNode.fixed ? "#f1f5f9" : "#ffffff",
+                      background: selectedNode.fixed || isGeometryFrozen ? "#f1f5f9" : "#ffffff",
                     }}
                   />
                 </label>
@@ -268,14 +291,14 @@ export const PropertyManager: React.FC = () => {
                     <NumericDraftInput
                       key={`${selectedNode.id}-${rot}`}
                       ariaLabel={`${selectedNode.id}-${rot}`}
-                      disabled={selectedNode.fixed}
+                      disabled={selectedNode.fixed || isGeometryFrozen}
                       value={Number(((selectedNode.pose[rot] * 180) / Math.PI).toFixed(2))}
                       onCommit={(deg) =>
                         updateNodePose(selectedNode.id, { [rot]: (deg * Math.PI) / 180 })
                       }
                       style={{
                         ...inputStyle,
-                        background: selectedNode.fixed ? "#f1f5f9" : "#ffffff",
+                        background: selectedNode.fixed || isGeometryFrozen ? "#f1f5f9" : "#ffffff",
                       }}
                     />
                   </label>
@@ -283,6 +306,58 @@ export const PropertyManager: React.FC = () => {
               </div>
             )}
           </div>
+
+          {selectedNode.kind === "slm" && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 6, padding: "6px 8px", borderRadius: 6, background: "#faf5ff", border: "1px solid #e9d5ff" }}>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
+                <label style={{ display: "flex", flexDirection: "column", gap: 2, fontSize: 10.5 }}>
+                  <span style={{ color: "#6b21a8", fontWeight: 600 }}>光路形态</span>
+                  <select
+                    aria-label={`${selectedNode.id}-geometry_mode`}
+                    value={selectedNode.geometry_mode ?? "transmissive"}
+                    onChange={(e) =>
+                      updateSlmConfig(selectedNode.id, { geometry_mode: e.target.value as SLMGeometryMode })
+                    }
+                    style={{ padding: "3px 4px", borderRadius: 4, border: "1px solid #d8b4fe", fontSize: 11, background: "#ffffff" }}
+                  >
+                    <option value="transmissive">透射式</option>
+                    <option value="reflective">反射式 LCoS</option>
+                  </select>
+                </label>
+                <label style={{ display: "flex", flexDirection: "column", gap: 2, fontSize: 10.5 }}>
+                  <span style={{ color: "#6b21a8", fontWeight: 600 }}>调制模式</span>
+                  <select
+                    aria-label={`${selectedNode.id}-modulation_mode`}
+                    value={selectedNode.modulation_mode ?? "phase"}
+                    onChange={(e) =>
+                      updateSlmConfig(selectedNode.id, { modulation_mode: e.target.value as SLMModulationMode })
+                    }
+                    style={{ padding: "3px 4px", borderRadius: 4, border: "1px solid #d8b4fe", fontSize: 11, background: "#ffffff" }}
+                  >
+                    <option value="phase">纯相位</option>
+                    <option value="amplitude">振幅型</option>
+                  </select>
+                </label>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowSlmModal(true)}
+                style={{
+                  width: "100%",
+                  padding: "5px 8px",
+                  borderRadius: 4,
+                  border: "none",
+                  background: "#7c3aed",
+                  color: "#ffffff",
+                  fontWeight: 600,
+                  fontSize: 11.5,
+                  cursor: "pointer",
+                }}
+              >
+                打开相位加载编辑器 ({(selectedNode.phase_layers ?? []).length} 层)
+              </button>
+            </div>
+          )}
 
           <div>
             <div style={{ fontSize: 11, fontWeight: 600, color: "#475569", marginBottom: 4 }}>
@@ -306,6 +381,9 @@ export const PropertyManager: React.FC = () => {
                       f.key === "waist_radius_mm" ||
                       f.key === "aperture_radius_mm" ||
                       f.key === "m2" ||
+                      f.key === "power_mw" ||
+                      f.key === "exposure_ms" ||
+                      f.key === "quantum_efficiency" ||
                       f.key === "exposure_gain" ||
                       f.key === "bit_depth" ||
                       f.key === "full_well_ke" ||
@@ -313,6 +391,10 @@ export const PropertyManager: React.FC = () => {
                     }
                     value={
                       selectedNode.params[f.key] ??
+                      (selectedNode.kind === "camera" &&
+                      (f.key === "sensor_width_mm" || f.key === "sensor_height_mm")
+                        ? 2 * (selectedNode.params.aperture_radius_mm ?? 5.0)
+                        : undefined) ??
                       COMPONENT_REGISTRY[selectedNode.kind].defaultParams[f.key] ??
                       0
                     }
@@ -321,6 +403,23 @@ export const PropertyManager: React.FC = () => {
                 </label>
               ))}
             </div>
+            {selectedNode.kind === "camera" && (() => {
+              const apR = selectedNode.params.aperture_radius_mm ?? 5.0;
+              const wMm = selectedNode.params.sensor_width_mm ?? 2 * apR;
+              const hMm = selectedNode.params.sensor_height_mm ?? 2 * apR;
+              const pitchUm = Math.max(0.5, selectedNode.params.pixel_pitch_um ?? 3.45);
+              const bin = Math.max(1, Math.round(selectedNode.params.binning ?? 1));
+              const effUm = pitchUm * bin;
+              const resX = Math.max(1, Math.round((wMm * 1000) / effUm));
+              const resY = Math.max(1, Math.round((hMm * 1000) / effUm));
+              return (
+                <div style={{ marginTop: 6, padding: "5px 7px", borderRadius: 4, background: "#f0fdf4", border: "1px solid #bbf7d0", fontSize: 10.5, color: "#166534", lineHeight: 1.45 }}>
+                  物理阵列: <strong>{resX} × {resY} px</strong>
+                  <br />
+                  有效像元: {effUm.toFixed(2)} μm ({wMm.toFixed(1)}×{hMm.toFixed(1)} mm)
+                </div>
+              );
+            })()}
           </div>
 
           <div style={{ borderTop: "1px solid #e2e8f0", paddingTop: 6 }}>
@@ -341,7 +440,7 @@ export const PropertyManager: React.FC = () => {
                 cursor: "pointer",
               }}
             >
-              <span>{showErrorModel ? "▾ 公差与误差模型" : "▸ 公差与误差模型"}</span>
+              <span>{showErrorModel ? "▾ 近似实际偏置与公差模型" : "▸ 近似实际偏置与公差模型"}</span>
               <span style={{ fontSize: 10, color: "#94a3b8" }}>
                 ±{(selectedNode.error_spec?.pos_std_mm ?? 0.02).toFixed(2)}mm
               </span>
@@ -400,6 +499,40 @@ export const PropertyManager: React.FC = () => {
                     onCommit={(v) => updateNodeErrorSpec(selectedNode.id, { tilt_x_mrad: v })}
                   />
                 </label>
+                <label style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                  <span style={{ fontSize: 10, color: "#64748b" }}>轴向 ΔZ (mm)</span>
+                  <NumericDraftInput
+                    key={`${selectedNode.id}-err_dz`}
+                    ariaLabel={`${selectedNode.id}-err_dz`}
+                    step={0.1}
+                    value={selectedNode.error_spec?.dz_mm ?? 0}
+                    onCommit={(v) => updateNodeErrorSpec(selectedNode.id, { dz_mm: v })}
+                  />
+                </label>
+                <label style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                  <span style={{ fontSize: 10, color: "#64748b" }}>俯仰 θy (mrad)</span>
+                  <NumericDraftInput
+                    key={`${selectedNode.id}-err_ty`}
+                    ariaLabel={`${selectedNode.id}-err_ty`}
+                    step={0.2}
+                    value={selectedNode.error_spec?.tilt_y_mrad ?? 0}
+                    onCommit={(v) => updateNodeErrorSpec(selectedNode.id, { tilt_y_mrad: v })}
+                  />
+                </label>
+                {selectedNode.kind === "lens" && (
+                  <label style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                    <span style={{ fontSize: 10, color: "#64748b" }}>焦距偏差 Δf/f (%)</span>
+                    <NumericDraftInput
+                      key={`${selectedNode.id}-err_frel`}
+                      ariaLabel={`${selectedNode.id}-focal_rel`}
+                      step={0.5}
+                      min={-45}
+                      max={45}
+                      value={Number(((selectedNode.error_spec?.focal_rel ?? 0) * 100).toFixed(2))}
+                      onCommit={(pct) => updateNodeErrorSpec(selectedNode.id, { focal_rel: pct / 100 })}
+                    />
+                  </label>
+                )}
                 {selectedNode.kind === "lens" && (
                   <label style={{ display: "flex", flexDirection: "column", gap: 2 }}>
                     <span style={{ fontSize: 10, color: "#64748b" }}>焦距公差 (%)</span>
@@ -420,7 +553,7 @@ export const PropertyManager: React.FC = () => {
 
           <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 4, paddingTop: 2 }}>
             <span style={{ fontSize: 11, fontWeight: 600, color: "#64748b", marginRight: 2 }}>端口:</span>
-            {COMPONENT_REGISTRY[selectedNode.kind].ports.map((p) => (
+            {getNodePorts(selectedNode).map((p) => (
               <span
                 key={p.name}
                 style={{
@@ -481,6 +614,35 @@ export const PropertyManager: React.FC = () => {
             </label>
           )}
 
+          {selectedConstraint.type === "mirror_reflection" && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+              <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11.5, color: "#334155", cursor: "pointer" }}>
+                <input
+                  type="checkbox"
+                  checked={selectedConstraint.bend_angle_deg !== null && selectedConstraint.bend_angle_deg !== undefined}
+                  onChange={(e) =>
+                    updateConstraintBendAngle(selectedConstraint.id, e.target.checked ? 90.0 : null)
+                  }
+                />
+                <span>锁定折转角 (取消为自适应命中)</span>
+              </label>
+              {selectedConstraint.bend_angle_deg !== null && selectedConstraint.bend_angle_deg !== undefined && (
+                <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                  <span style={{ fontSize: 11, color: "#64748b" }}>折转角 (°)</span>
+                  <NumericDraftInput
+                    key={`constraint-${selectedConstraint.id}-bend`}
+                    ariaLabel={`constraint-${selectedConstraint.id}-bend`}
+                    min={0.5}
+                    max={179.5}
+                    step={5}
+                    disallowZero
+                    value={selectedConstraint.bend_angle_deg}
+                    onCommit={(v) => updateConstraintBendAngle(selectedConstraint.id, v)}
+                  />
+                </label>
+              )}
+            </div>
+          )}
           <button
             onClick={() => removeConstraint(selectedConstraint.id)}
             style={{
@@ -528,5 +690,13 @@ export const PropertyManager: React.FC = () => {
         </div>
       )}
     </aside>
+      {showSlmModal && selectedNode && selectedNode.kind === "slm" && (
+        <SLMPhaseModal
+          node={selectedNode}
+          preview={slmPreviews[selectedNode.id] ?? null}
+          onClose={() => setShowSlmModal(false)}
+        />
+      )}
+    </>
   );
 };

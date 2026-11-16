@@ -82,6 +82,35 @@ function InstrumentMesh({
             <meshStandardMaterial color="#dc2626" />
           </mesh>
         </group>
+      ) : node.kind === "slm" ? (
+        <group>
+          <mesh>
+            <boxGeometry args={[6, 26, 30]} />
+            <meshStandardMaterial color={selected ? "#2563eb" : "#4c1d95"} metalness={0.45} roughness={0.35} />
+          </mesh>
+          <mesh position={[-3.3, 0, 0]}>
+            <boxGeometry args={[1.0, 18, 22]} />
+            <meshStandardMaterial color="#a855f7" metalness={0.75} roughness={0.18} />
+          </mesh>
+        </group>
+      ) : node.kind === "beamsplitter" ? (
+        <group>
+          <mesh>
+            <boxGeometry args={[3.0, apR * 1.9, apR * 1.9]} />
+            <meshPhysicalMaterial color="#38bdf8" transparent opacity={0.42} roughness={0.08} metalness={0.1} />
+          </mesh>
+          <mesh>
+            <boxGeometry args={[3.4, apR * 2.0, 1.5]} />
+            <meshStandardMaterial color={selected ? "#2563eb" : "#0284c7"} metalness={0.5} roughness={0.35} />
+          </mesh>
+        </group>
+      ) : node.kind === "aperture" ? (
+        <group>
+          <mesh rotation={[0, Math.PI / 2, 0]}>
+            <ringGeometry args={[Math.min(apR, 14), Math.max(apR + 5, 16), 32]} />
+            <meshStandardMaterial color={selected ? "#2563eb" : "#0f766e"} side={THREE.DoubleSide} metalness={0.4} roughness={0.5} />
+          </mesh>
+        </group>
       ) : (
         <group>
           <mesh>
@@ -159,15 +188,14 @@ function GaussianBeamEnvelope({
   samples: BeamSamplePointDTO[];
   beamColor: string;
 }) {
-  const centerlinePoints = useMemo(() => {
-    const pts: [number, number, number][] = [];
-    for (const seg of segments) {
-      pts.push([seg.start_mm[0], seg.start_mm[2], -seg.start_mm[1]]);
-      pts.push([seg.end_mm[0], seg.end_mm[2], -seg.end_mm[1]]);
-    }
-    return pts;
-  }, [segments]);
-
+  const segmentLines = useMemo(
+    () =>
+      segments.map((seg) => [
+        [seg.start_mm[0], seg.start_mm[2], -seg.start_mm[1]] as [number, number, number],
+        [seg.end_mm[0], seg.end_mm[2], -seg.end_mm[1]] as [number, number, number],
+      ]),
+    [segments]
+  );
   const envelopeGeometry = useMemo(() => {
     if (samples.length < 2) return null;
     const radialSegs = 20;
@@ -205,6 +233,9 @@ function GaussianBeamEnvelope({
 
     const ringStride = radialSegs + 1;
     for (let i = 0; i < samples.length - 1; i++) {
+      const bCurr = samples[i].branch_id ?? "main";
+      const bNext = samples[i + 1].branch_id ?? "main";
+      if (bCurr !== bNext) continue;
       for (let j = 0; j < radialSegs; j++) {
         const a = i * ringStride + j;
         const b = (i + 1) * ringStride + j;
@@ -223,7 +254,9 @@ function GaussianBeamEnvelope({
 
   return (
     <group>
-      {centerlinePoints.length >= 2 && <Line points={centerlinePoints} color={beamColor} lineWidth={2.2} />}
+      {segmentLines.map((pts, idx) => (
+        <Line key={idx} points={pts} color={beamColor} lineWidth={2.2} />
+      ))}
       {envelopeGeometry && (
         <mesh geometry={envelopeGeometry}>
           <meshBasicMaterial color={beamColor} transparent opacity={0.22} side={THREE.DoubleSide} depthWrite={false} />

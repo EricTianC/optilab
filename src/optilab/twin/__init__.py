@@ -1,29 +1,26 @@
-"""Part 3: Error modeling, sensitivity/Monte Carlo analysis, and SLM+Camera digital twin."""
+"""Part 3: Differentiable Tier-3 Optical Bench Twin, SLM/Camera hardware models & closed-loop optimization."""
 
-from optilab.twin.error_model import (
-    InstrumentErrorSpec,
-    MonteCarloReport,
-    compute_intensity_metrics,
-    compute_jacobian_sensitivity,
-    run_monte_carlo_tolerance,
-)
-from optilab.twin.slm_camera import (
-    AlignmentErrorConfig,
+from optilab.twin.bench_twin import (
     CameraSensorModel,
+    build_target_intensity_tensor,
+    CompiledBenchWavefront,
     OptimizationResult,
-    SLMCameraOptimizer,
     SLMHardwareModel,
+    compile_bench_wavefront,
+    default_torch_device,
+    infer_alignment_errors_from_camera,
+    optimize_slm_to_target,
 )
-
+from optilab.twin.triage import analyze_alignment_triage
 __all__ = [
-    "AlignmentErrorConfig",
     "CameraSensorModel",
-    "InstrumentErrorSpec",
-    "MonteCarloReport",
+    "build_target_intensity_tensor",
+    "CompiledBenchWavefront",
     "OptimizationResult",
-    "SLMCameraOptimizer",
     "SLMHardwareModel",
-    "compute_intensity_metrics",
-    "compute_jacobian_sensitivity",
-    "run_monte_carlo_tolerance",
+    "compile_bench_wavefront",
+    "default_torch_device",
+    "infer_alignment_errors_from_camera",
+    "optimize_slm_to_target",
+    "analyze_alignment_triage",
 ]

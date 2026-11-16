@@ -2,22 +2,36 @@ import { create } from "zustand";
 import { cloneProject } from "../domain/commands";
 import { createNodeFromRegistry } from "../domain/registry";
 import type {
+  AlignmentTriageReportDTO,
   AnalysisTab,
   BeamSamplePointDTO,
   BOMItemDTO,
+  CameraPhysicsEngine,
   CameraPreviewDTO,
+  CameraRawFrame,
+  CameraViewMode,
   ConstraintSolveReportDTO,
   ErrorSpecDTO,
   GaussianComponentReportDTO,
+  HardwareMode,
+  HardwareStatusDTO,
+  HumanEscalationDTO,
   InstrumentKind,
   InteractionTool,
   OpticalProject,
   OpticalSegmentDTO,
   Pose6D,
+  PhaseLayerDTO,
+  ProbeCalibrationResultDTO,
   ProjectTemplateId,
   SavedProjectSummaryDTO,
+  SLMGeometryMode,
+  SLMModulationMode,
+  SLMPreviewDTO,
   ToleranceReportDTO,
+  TargetSynthesisResultDTO,
   ViewMode,
+  WorkflowStage,
 } from "../domain/types";
 
 export function makeLaserLensCameraPreset(): OpticalProject {
@@ -47,55 +61,6 @@ export function makeLaserLensCameraPreset(): OpticalProject {
   };
 }
 
-export function make4fFoldedPreset(): OpticalProject {
-  const l1 = createNodeFromRegistry("lens", "l1", { x: 50, y: 50, z: 100, rz: Math.PI / 2 }, false);
-  l1.params.focal_length_mm = 100;
-  const l2 = createNodeFromRegistry("lens", "l2", { x: 50, y: 300, z: 100, rz: Math.PI / 2 }, false);
-  l2.params.focal_length_mm = 150;
-  return {
-    version: "1.0",
-    name: "4f 折转成像系统",
-    bench: {
-      widthMm: 1200,
-      heightMm: 900,
-      gridPitchMm: 25.0,
-      postHeightMm: 100.0,
-      unitSystem: "metric",
-    },
-    nodes: [
-      createNodeFromRegistry("laser", "laser1", { x: -100, y: -50, z: 100, rz: 0 }, true),
-      createNodeFromRegistry("mirror", "m1", { x: 50, y: -50, z: 100, rz: -Math.PI / 4 }, false),
-      l1,
-      l2,
-      createNodeFromRegistry("camera", "cam1", { x: 50, y: 450, z: 100, rz: Math.PI / 2 }, false),
-    ],
-    constraints: [
-      { id: "c1", enabled: true, type: "table_plane", node_id: "m1", height_mm: 100 },
-      { id: "c2", enabled: true, type: "table_plane", node_id: "l1", height_mm: 100 },
-      { id: "c3", enabled: true, type: "table_plane", node_id: "l2", height_mm: 100 },
-      { id: "c4", enabled: true, type: "table_plane", node_id: "cam1", height_mm: 100 },
-      {
-        id: "c5",
-        enabled: true,
-        type: "mirror_reflection",
-        in_node: "laser1",
-        in_port: "out",
-        mirror_node: "m1",
-        mirror_port: "normal",
-        out_node: "l1",
-        out_port: "in",
-        bend_angle_deg: 90,
-      },
-      { id: "c6", enabled: true, type: "axial_distance", node_a: "laser1", port_a: "out", node_b: "m1", port_b: "normal", distance_mm: 150 },
-      { id: "c7", enabled: true, type: "axial_distance", node_a: "m1", port_a: "normal", node_b: "l1", port_b: "in", distance_mm: 100 },
-      { id: "c8", enabled: true, type: "coaxial", node_a: "l1", port_a: "out", node_b: "l2", port_b: "in" },
-      { id: "c9", enabled: true, type: "axial_distance", node_a: "l1", port_a: "out", node_b: "l2", port_b: "in", distance_mm: 250 },
-      { id: "c10", enabled: true, type: "coaxial", node_a: "l2", port_a: "out", node_b: "cam1", port_b: "in" },
-      { id: "c11", enabled: true, type: "axial_distance", node_a: "l2", port_a: "out", node_b: "cam1", port_b: "in", distance_mm: 150 },
-    ],
-  };
-}
-
 interface SessionSnapshotDTO {
   project_id: string;
   revision: number;
@@ -115,7 +80,11 @@ interface SessionSnapshotDTO {
   } | null;
   tolerance_report: ToleranceReportDTO | null;
   camera_preview: CameraPreviewDTO | null;
+  slm_previews: Record<string, SLMPreviewDTO>;
   bom_items: BOMItemDTO[];
+  triage_report?: AlignmentTriageReportDTO | null;
+  hardware_status?: HardwareStatusDTO | null;
+  human_escalation?: HumanEscalationDTO | null;
 }
 
 interface DragSnapshot {
@@ -125,6 +94,7 @@ interface DragSnapshot {
 
 interface WorkbenchState {
   projectId: string;
+  workflowStage: WorkflowStage;
   project: OpticalProject;
   savedProjects: SavedProjectSummaryDTO[];
   revision: number;
@@ -153,10 +123,26 @@ interface WorkbenchState {
   solveReport: ConstraintSolveReportDTO | null;
   toleranceReport: ToleranceReportDTO | null;
   cameraPreview: CameraPreviewDTO | null;
+  cameraRawFrame: CameraRawFrame | null;
+  cameraViewMode: CameraViewMode;
+  cameraPhysicsEngine: CameraPhysicsEngine;
+  cameraTargetNodeId: string | null;
+  cameraWoiRectMm: [number, number, number, number] | null;
+  cameraDownsample: number;
+  cameraCustomFovMm: number;
+  cameraGridSize: number;
+  cameraSimLoading: boolean;
+  cameraWorkloadPending: boolean;
+  slmPreviews: Record<string, SLMPreviewDTO>;
+  triageReport: AlignmentTriageReportDTO | null;
+  hardwareStatus: HardwareStatusDTO | null;
+  humanEscalation: HumanEscalationDTO | null;
+  lastCalibrationResult: ProbeCalibrationResultDTO | null;
+  lastSynthesisResult: TargetSynthesisResultDTO | null;
+  operatorRunning: boolean;
   apiBaseUrl: string;
   isSolving: boolean;
   errorMsg: string | null;
-
   connectSessionWs: () => void;
   setTool: (tool: InteractionTool, placingKind?: InstrumentKind | null) => void;
   setViewMode: (mode: ViewMode) => void;
@@ -175,7 +161,6 @@ interface WorkbenchState {
   openSavedProject: (projectId: string) => void;
   duplicateProject: (newName?: string) => void;
   deleteSavedProject: (projectId: string) => void;
-  loadPreset: (preset: "laser_lens_camera" | "4f_folded") => void;
   importProjectJson: (raw: string) => void;
   placeComponent: (kind: InstrumentKind, x: number, y: number) => void;
   removeComponent: (id: string) => void;
@@ -189,17 +174,59 @@ interface WorkbenchState {
   updateNodeErrorSpec: (id: string, errorSpec: Partial<ErrorSpecDTO>) => void;
   addCoaxialConstraint: (nodeA: string, portA: string, nodeB: string, portB: string) => void;
   addAxialDistanceConstraint: (nodeA: string, portA: string, nodeB: string, portB: string, distanceMm: number) => void;
+  addMirrorReflectionConstraint: (
+    inNode: string,
+    inPort: string,
+    mirrorNode: string,
+    mirrorPort: string,
+    outNode: string,
+    outPort: string,
+    bendAngleDeg?: number | null
+  ) => void;
   updateConstraintDistance: (constraintId: string, distanceMm: number) => void;
+  updateConstraintBendAngle: (constraintId: string, bendAngleDeg: number | null) => void;
   toggleConstraintEnabled: (constraintId: string) => void;
   removeConstraint: (constraintId: string) => void;
 
   solveAndSimulate: () => Promise<void>;
   resampleCameraFrame: (seed?: number) => Promise<void>;
+  setCameraSimOptions: (opts: {
+    viewMode?: CameraViewMode;
+    physicsEngine?: CameraPhysicsEngine;
+    targetNodeId?: string | null;
+    woiRectMm?: [number, number, number, number] | null;
+    downsample?: number;
+    customFovMm?: number;
+    gridSize?: number;
+    forceRun?: boolean;
+  }) => Promise<void>;
+  updateSlmConfig: (
+    id: string,
+    patch: {
+      geometry_mode?: SLMGeometryMode;
+      modulation_mode?: SLMModulationMode;
+      phase_layers?: PhaseLayerDTO[];
+    }
+  ) => void;
+  setSlmPhaseArray: (id: string, phase: number[][], label?: string) => void;
+  setWorkflowStage: (stage: WorkflowStage) => Promise<void>;
+  applyTriageCompensation: (slmNodeId?: string) => Promise<void>;
+  configureHardwareBridge: (mode: HardwareMode, rigSeed?: number) => Promise<void>;
+  runProbeCalibration: (inferNodeId?: string) => Promise<void>;
+  runTargetSynthesis: (targetSpec: Record<string, unknown>) => Promise<void>;
+  postHumanEscalation: (payload: {
+    title: string;
+    reason: string;
+    node_id?: string | null;
+    knob_instruction?: string;
+    severity?: "critical" | "warning" | "info";
+  }) => Promise<void>;
+  clearHumanEscalation: () => Promise<void>;
 }
 
 let activeWs: WebSocket | null = null;
 let reconnectTimer: number | null = null;
-
+let cameraReqSeq = 0;
 function computeLocalBom(project: OpticalProject): BOMItemDTO[] {
   const pitch = Math.max(project.bench.gridPitchMm, 1);
   return project.nodes.map((n) => {
@@ -226,30 +253,56 @@ const initialProject = makeLaserLensCameraPreset();
 
 export const useOpticalBenchStore = create<WorkbenchState>((set, get) => {
   const applySnapshot = (snap: SessionSnapshotDTO) => {
-    const { selectedNodeId, selectedConstraintId, dragSnapshot } = get();
-    // Avoid clobbering active mid-drag preview
+    const { selectedNodeId, selectedConstraintId, dragSnapshot, cameraTargetNodeId, projectId } = get();
     if (dragSnapshot) return;
+    const nextPid = snap.project_id ?? "laser-lens-camera";
+    const switchedProject = nextPid !== projectId;
     const nodeStillExists = selectedNodeId && snap.project.nodes.some((n) => n.id === selectedNodeId);
     const cStillExists =
       selectedConstraintId && snap.project.constraints.some((c) => c.id === selectedConstraintId);
+    const targetStillExists =
+      !switchedProject && cameraTargetNodeId && snap.project.nodes.some((n) => n.id === cameraTargetNodeId);
+    const nextTargetId = targetStillExists ? cameraTargetNodeId : null;
+    const hasSegments = (snap.segments ?? []).length > 0;
+
+    let nextDownsample = get().cameraDownsample;
+    const nextWoi = switchedProject ? null : get().cameraWoiRectMm;
+    if (switchedProject && snap.camera_preview?.sensor) {
+      const s = snap.camera_preview.sensor;
+      nextDownsample = Math.max(1, Math.ceil(Math.max(s.sensor_res_x, s.sensor_res_y) / 96));
+    }
 
     set({
-      projectId: snap.project_id ?? "laser-lens-camera",
+      projectId: nextPid,
+      workflowStage: snap.project.workflow_stage ?? "design",
       project: snap.project,
       savedProjects: snap.projects ?? [],
       revision: snap.revision,
       undoCount: snap.undo_count,
+      redoCount: snap.redo_count,
       solveReport: snap.solve_report,
       toleranceReport: snap.tolerance_report ?? null,
-      cameraPreview: snap.camera_preview ?? null,
+      cameraPreview: hasSegments ? get().cameraPreview : null,
+      cameraRawFrame: hasSegments ? get().cameraRawFrame : null,
+      cameraTargetNodeId: nextTargetId,
+      cameraWoiRectMm: nextWoi,
+      cameraDownsample: nextDownsample,
+      slmPreviews: snap.slm_previews ?? {},
       segments: snap.segments ?? [],
       beamSamples: snap.gaussian_result?.samples ?? [],
       componentReports: snap.gaussian_result?.component_reports ?? [],
       simWarnings: snap.gaussian_result?.warnings ?? [],
       bomItems: snap.bom_items ?? computeLocalBom(snap.project),
+      selectedNodeId: nodeStillExists ? selectedNodeId : (snap.project.nodes[0]?.id ?? null),
       selectedConstraintId: cStillExists ? selectedConstraintId : null,
+      triageReport: snap.triage_report ?? null,
+      hardwareStatus: snap.hardware_status ?? null,
+      humanEscalation: snap.human_escalation ?? null,
       errorMsg: null,
     });
+    if (hasSegments && !get().cameraWorkloadPending) {
+      void get().resampleCameraFrame(42);
+    }
   };
 
   const sessionRequest = async (path: string, method: string, body?: unknown) => {
@@ -282,6 +335,7 @@ export const useOpticalBenchStore = create<WorkbenchState>((set, get) => {
 
   return {
     projectId: "laser-lens-camera",
+    workflowStage: "design",
     project: initialProject,
     savedProjects: [],
     revision: 1,
@@ -310,6 +364,23 @@ export const useOpticalBenchStore = create<WorkbenchState>((set, get) => {
     solveReport: null,
     toleranceReport: null,
     cameraPreview: null,
+    cameraRawFrame: null,
+    cameraViewMode: "woi",
+    cameraPhysicsEngine: "gaussian",
+    cameraTargetNodeId: null,
+    cameraWoiRectMm: null,
+    cameraDownsample: 32,
+    cameraCustomFovMm: 2.0,
+    cameraGridSize: 96,
+    cameraSimLoading: false,
+    cameraWorkloadPending: false,
+    slmPreviews: {},
+    triageReport: null,
+    hardwareStatus: null,
+    humanEscalation: null,
+    lastCalibrationResult: null,
+    lastSynthesisResult: null,
+    operatorRunning: false,
     apiBaseUrl: "",
     isSolving: false,
     errorMsg: null,
@@ -402,14 +473,6 @@ export const useOpticalBenchStore = create<WorkbenchState>((set, get) => {
       void sessionRequest(`/api/v1/projects/${encodeURIComponent(projectId)}`, "DELETE");
     },
 
-    loadPreset: (preset) => {
-      const next = preset === "laser_lens_camera" ? makeLaserLensCameraPreset() : make4fFoldedPreset();
-      void sessionRequest("/api/v1/session/project", "PUT", {
-        ...next,
-        record_history: true,
-        action_label: `load_preset:${preset}`,
-      });
-    },
     importProjectJson: (raw) => {
       try {
         const parsed = JSON.parse(raw) as OpticalProject;
@@ -446,6 +509,7 @@ export const useOpticalBenchStore = create<WorkbenchState>((set, get) => {
 
     beginNodeDrag: (id) => {
       const { project } = get();
+      if (get().workflowStage !== "design") return;
       const node = project.nodes.find((n) => n.id === id);
       if (!node || node.fixed) return;
       set({ dragSnapshot: { nodeId: id, before: cloneProject(project) } });
@@ -531,15 +595,137 @@ export const useOpticalBenchStore = create<WorkbenchState>((set, get) => {
     },
 
     resampleCameraFrame: async (seed = Math.floor(Math.random() * 100000)) => {
-      const { apiBaseUrl } = get();
+      const {
+        apiBaseUrl,
+        cameraViewMode,
+        cameraPhysicsEngine,
+        cameraTargetNodeId,
+        cameraWoiRectMm,
+        cameraDownsample,
+        cameraCustomFovMm,
+        cameraGridSize,
+      } = get();
+      const reqId = ++cameraReqSeq;
+      set({ cameraSimLoading: true, cameraWorkloadPending: false });
       try {
-        const resp = await fetch(`${apiBaseUrl}/api/v1/session/camera-sim?grid_size=64&seed=${seed}`);
+        const params = new URLSearchParams({
+          grid_size: String(cameraGridSize),
+          seed: String(seed),
+          view_mode: cameraViewMode,
+          physics_engine: cameraPhysicsEngine,
+          include_overview: "true",
+          downsample: String(cameraDownsample),
+        });
+        if (cameraViewMode === "custom_fov") {
+          params.set("custom_fov_mm", String(cameraCustomFovMm));
+        }
+        if (cameraViewMode === "woi" && cameraWoiRectMm) {
+          params.set("woi_x0_mm", String(cameraWoiRectMm[0]));
+          params.set("woi_y0_mm", String(cameraWoiRectMm[1]));
+          params.set("woi_x1_mm", String(cameraWoiRectMm[2]));
+          params.set("woi_y1_mm", String(cameraWoiRectMm[3]));
+        }
+        if (cameraTargetNodeId) {
+          params.set("target_node_id", cameraTargetNodeId);
+        }
+        const { workflowStage, hardwareStatus } = get();
+        const useHardwareCapture =
+          workflowStage === "live" &&
+          hardwareStatus?.mode !== undefined &&
+          hardwareStatus.mode !== "twin_sim";
+        const endpoint = useHardwareCapture ? "/api/v1/hardware/capture" : "/api/v1/session/camera-sim";
+        const resp = await fetch(`${apiBaseUrl}${endpoint}?${params.toString()}`);
         if (!resp.ok) throw new Error(await resp.text());
         const data = (await resp.json()) as CameraPreviewDTO;
-        set({ cameraPreview: data });
+        if (reqId !== cameraReqSeq) return;
+
+        let rawFrame: CameraRawFrame | null = null;
+        if (data.is_large_frame && data.raw_url && data.frame_id && data.sensor) {
+          const rawResp = await fetch(`${apiBaseUrl}${data.raw_url}`);
+          if (rawResp.ok) {
+            const buf = await rawResp.arrayBuffer();
+            if (reqId !== cameraReqSeq) return;
+            rawFrame = {
+              frameId: data.frame_id,
+              nx: data.sensor.grid_nx,
+              ny: data.sensor.grid_ny,
+              maxAdu: data.sensor.max_adu,
+              data: new Uint16Array(buf),
+            };
+          }
+        }
+        if (reqId === cameraReqSeq) {
+          set({ cameraPreview: data, cameraRawFrame: rawFrame, cameraSimLoading: false });
+        }
       } catch (err) {
-        set({ errorMsg: err instanceof Error ? err.message : String(err) });
+        if (reqId === cameraReqSeq) {
+          set({
+            cameraSimLoading: false,
+            errorMsg: err instanceof Error ? err.message : String(err),
+          });
+        }
       }
+    },
+
+    setCameraSimOptions: async (opts) => {
+      let nextWoi = opts.woiRectMm !== undefined ? opts.woiRectMm : get().cameraWoiRectMm;
+      const nextDs = opts.downsample !== undefined ? opts.downsample : get().cameraDownsample;
+      const nextMode = opts.viewMode ?? get().cameraViewMode;
+      const prevTarget = get().cameraTargetNodeId;
+      const nextTarget = opts.targetNodeId !== undefined ? opts.targetNodeId : prevTarget;
+
+      if (nextTarget !== prevTarget) {
+        nextWoi = null;
+      }
+
+      const sensor = get().cameraPreview?.sensor;
+      let isHeavy = false;
+      if (sensor && nextMode === "woi" && nextTarget === prevTarget) {
+        const effMm = sensor.effective_pitch_um * 1e-3;
+        const hw = 0.5 * sensor.sensor_width_mm;
+        const hh = 0.5 * sensor.sensor_height_mm;
+        const [x0, y0, x1, y1] = nextWoi ?? [-hw, -hh, hw, hh];
+        const pxW = Math.max(1, Math.round(Math.abs(x1 - x0) / effMm));
+        const pxH = Math.max(1, Math.round(Math.abs(y1 - y0) / effMm));
+        const outNx = Math.max(1, Math.ceil(pxW / Math.max(1, nextDs)));
+        const outNy = Math.max(1, Math.ceil(pxH / Math.max(1, nextDs)));
+        isHeavy = outNx * outNy > 262_144;
+      }
+
+      set((state) => ({
+        cameraViewMode: nextMode,
+        cameraPhysicsEngine: opts.physicsEngine ?? state.cameraPhysicsEngine,
+        cameraTargetNodeId: nextTarget,
+        cameraWoiRectMm: nextWoi,
+        cameraDownsample: nextDs,
+        cameraCustomFovMm: opts.customFovMm ?? state.cameraCustomFovMm,
+        cameraGridSize: opts.gridSize ?? state.cameraGridSize,
+        cameraWorkloadPending: isHeavy && !opts.forceRun,
+      }));
+
+      if (!isHeavy || opts.forceRun) {
+        await get().resampleCameraFrame(42);
+      }
+    },
+
+    updateSlmConfig: (id, patch) => {
+      set((state) => ({
+        project: {
+          ...state.project,
+          nodes: state.project.nodes.map((n) => (n.id === id ? { ...n, ...patch } : n)),
+        },
+      }));
+      void sessionRequest(`/api/v1/session/nodes/${encodeURIComponent(id)}`, "PATCH", patch);
+    },
+
+    setSlmPhaseArray: (id, phase, label = "uploaded_phase") => {
+      void sessionRequest(`/api/v1/session/slm/${encodeURIComponent(id)}/set-phase`, "POST", {
+        phase,
+        wrap: true,
+        layer_id: "custom",
+        replace: false,
+        label,
+      });
     },
     addCoaxialConstraint: (nodeA, portA, nodeB, portB) => {
       const { project } = get();
@@ -574,12 +760,40 @@ export const useOpticalBenchStore = create<WorkbenchState>((set, get) => {
       });
     },
 
+    addMirrorReflectionConstraint: (
+      inNode,
+      inPort,
+      mirrorNode,
+      mirrorPort,
+      outNode,
+      outPort,
+      bendAngleDeg = null
+    ) => {
+      if (inNode === mirrorNode || mirrorNode === outNode || inNode === outNode) return;
+      void sessionRequest("/api/v1/session/constraints", "POST", {
+        type: "mirror_reflection",
+        enabled: true,
+        in_node: inNode,
+        in_port: inPort,
+        mirror_node: mirrorNode,
+        mirror_port: mirrorPort,
+        out_node: outNode,
+        out_port: outPort,
+        bend_angle_deg: bendAngleDeg,
+      });
+    },
+
     updateConstraintDistance: (constraintId, distanceMm) => {
       void sessionRequest(`/api/v1/session/constraints/${encodeURIComponent(constraintId)}`, "PATCH", {
         distance_mm: distanceMm,
       });
     },
 
+    updateConstraintBendAngle: (constraintId, bendAngleDeg) => {
+      void sessionRequest(`/api/v1/session/constraints/${encodeURIComponent(constraintId)}`, "PATCH", {
+        bend_angle_deg: bendAngleDeg,
+      });
+    },
     toggleConstraintEnabled: (constraintId) => {
       const c = get().project.constraints.find((item) => item.id === constraintId);
       if (!c) return;
@@ -599,6 +813,102 @@ export const useOpticalBenchStore = create<WorkbenchState>((set, get) => {
         record_history: false,
         action_label: "solve_and_simulate",
       });
+    },
+    setWorkflowStage: async (stage) => {
+      if (stage !== "design") {
+        set({ activeTool: "select", placingKind: null });
+      }
+      await sessionRequest("/api/v1/session/stage", "PATCH", { stage });
+    },
+
+    applyTriageCompensation: async (slmNodeId) => {
+      set({ operatorRunning: true, errorMsg: null });
+      try {
+        await sessionRequest("/api/v1/session/triage/compensate", "POST", {
+          slm_node_id: slmNodeId ?? null,
+        });
+      } finally {
+        set({ operatorRunning: false });
+      }
+    },
+
+    configureHardwareBridge: async (mode, rigSeed = 2026) => {
+      set({ operatorRunning: true, errorMsg: null });
+      try {
+        await sessionRequest("/api/v1/hardware/config", "POST", {
+          mode,
+          rig_seed: rigSeed,
+        });
+      } finally {
+        set({ operatorRunning: false });
+      }
+    },
+
+    runProbeCalibration: async (inferNodeId) => {
+      const { apiBaseUrl } = get();
+      set({ operatorRunning: true, errorMsg: null });
+      try {
+        const resp = await fetch(`${apiBaseUrl}/api/v1/session/calibrate-probes`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ infer_node_id: inferNodeId ?? null }),
+        });
+        if (!resp.ok) {
+          let detail = await resp.text();
+          try {
+            const parsed = JSON.parse(detail) as { detail?: string };
+            if (parsed.detail) detail = parsed.detail;
+          } catch {
+            // keep text
+          }
+          throw new Error(detail);
+        }
+        const res = (await resp.json()) as ProbeCalibrationResultDTO & { snapshot?: SessionSnapshotDTO };
+        set({ lastCalibrationResult: res });
+        if (res.snapshot) applySnapshot(res.snapshot);
+      } catch (err) {
+        set({ errorMsg: err instanceof Error ? err.message : String(err) });
+      } finally {
+        set({ operatorRunning: false });
+      }
+    },
+
+    runTargetSynthesis: async (targetSpec) => {
+      const { apiBaseUrl } = get();
+      set({ operatorRunning: true, errorMsg: null });
+      try {
+        const resp = await fetch(`${apiBaseUrl}/api/v1/session/synthesize-target`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ target_spec: targetSpec }),
+        });
+        if (!resp.ok) {
+          let detail = await resp.text();
+          try {
+            const parsed = JSON.parse(detail) as { detail?: string };
+            if (parsed.detail) detail = parsed.detail;
+          } catch {
+            // keep text
+          }
+          throw new Error(detail);
+        }
+        const res = (await resp.json()) as TargetSynthesisResultDTO & { snapshot?: SessionSnapshotDTO };
+        set({ lastSynthesisResult: res });
+        if (res.snapshot) applySnapshot(res.snapshot);
+        await get().resampleCameraFrame(42);
+      } catch (err) {
+        set({ errorMsg: err instanceof Error ? err.message : String(err) });
+      } finally {
+        set({ operatorRunning: false });
+      }
+    },
+
+    postHumanEscalation: async (payload) => {
+      await sessionRequest("/api/v1/session/escalation", "POST", payload);
+    },
+
+    clearHumanEscalation: async () => {
+      await sessionRequest("/api/v1/session/escalation", "DELETE");
     },
   };
 });

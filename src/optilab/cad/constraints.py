@@ -39,12 +39,12 @@ class InstrumentNode:
     """Rigid optical component on the optical bench with ports and physical parameters."""
 
     id: str
-    kind: Literal["laser", "lens", "mirror", "slm", "camera", "aperture"]
+    kind: Literal["laser", "lens", "mirror", "slm", "camera", "aperture", "beamsplitter"]
     pose: Pose6D = field(default_factory=Pose6D)
     fixed: bool = False
     ports: dict[str, OpticalPort] = field(default_factory=dict)
     params: dict[str, float] = field(default_factory=dict)
-
+    meta: dict[str, Any] = field(default_factory=dict)
     def get_port(self, port_name: str) -> OpticalPort:
         if port_name not in self.ports:
             avail = ", ".join(sorted(self.ports.keys()))
@@ -69,6 +69,7 @@ def make_laser_source(
     wavelength_nm: float = 632.8,
     waist_radius_mm: float = 0.5,
     m2: float = 1.0,
+    power_mw: float = 10.0,
 ) -> InstrumentNode:
     return InstrumentNode(
         id=node_id,
@@ -82,6 +83,7 @@ def make_laser_source(
             "wavelength_nm": float(wavelength_nm),
             "waist_radius_mm": float(waist_radius_mm),
             "m2": float(m2),
+            "power_mw": float(power_mw),
         },
     )
 
@@ -139,19 +141,33 @@ def make_slm(
     pixel_pitch_um: float = 8.0,
     pose: Pose6D | None = None,
     fixed: bool = False,
+    geometry_mode: Literal["transmissive", "reflective"] = "transmissive",
+    modulation_mode: Literal["phase", "amplitude"] = "phase",
+    phase_layers: list[dict[str, Any]] | None = None,
 ) -> InstrumentNode:
+    if geometry_mode == "reflective":
+        ports = {
+            "normal": OpticalPort("normal", np.array([0.0, 0.0, 0.0]), np.array([-1.0, 0.0, 0.0])),
+        }
+    else:
+        ports = {
+            "in": OpticalPort("in", np.array([0.0, 0.0, 0.0]), np.array([-1.0, 0.0, 0.0])),
+            "out": OpticalPort("out", np.array([0.0, 0.0, 0.0]), np.array([1.0, 0.0, 0.0])),
+        }
     return InstrumentNode(
         id=node_id,
         kind="slm",
         pose=pose or Pose6D(),
         fixed=fixed,
-        ports={
-            "in": OpticalPort("in", np.array([0.0, 0.0, 0.0]), np.array([-1.0, 0.0, 0.0])),
-            "out": OpticalPort("out", np.array([0.0, 0.0, 0.0]), np.array([1.0, 0.0, 0.0])),
-        },
+        ports=ports,
         params={
             "aperture_radius_mm": float(aperture_radius_mm),
             "pixel_pitch_um": float(pixel_pitch_um),
+        },
+        meta={
+            "geometry_mode": geometry_mode,
+            "modulation_mode": modulation_mode,
+            "phase_layers": list(phase_layers or []),
         },
     )
 
@@ -174,6 +190,57 @@ def make_camera(
         params={
             "aperture_radius_mm": float(sensor_radius_mm),
             "pixel_pitch_um": float(pixel_pitch_um),
+        },
+    )
+
+
+def make_aperture(
+    node_id: str,
+    aperture_radius_mm: float = 5.0,
+    shape: Literal["circular", "rectangular"] = "circular",
+    width_mm: float = 10.0,
+    height_mm: float = 10.0,
+    pose: Pose6D | None = None,
+    fixed: bool = False,
+) -> InstrumentNode:
+    return InstrumentNode(
+        id=node_id,
+        kind="aperture",
+        pose=pose or Pose6D(),
+        fixed=fixed,
+        ports={
+            "in": OpticalPort("in", np.array([0.0, 0.0, 0.0]), np.array([-1.0, 0.0, 0.0])),
+            "out": OpticalPort("out", np.array([0.0, 0.0, 0.0]), np.array([1.0, 0.0, 0.0])),
+        },
+        params={
+            "aperture_radius_mm": float(aperture_radius_mm),
+            "width_mm": float(width_mm),
+            "height_mm": float(height_mm),
+        },
+        meta={"aperture_shape": shape},
+    )
+
+
+def make_beamsplitter(
+    node_id: str,
+    aperture_radius_mm: float = 12.7,
+    split_ratio: float = 0.5,
+    pose: Pose6D | None = None,
+    fixed: bool = False,
+) -> InstrumentNode:
+    return InstrumentNode(
+        id=node_id,
+        kind="beamsplitter",
+        pose=pose or Pose6D(),
+        fixed=fixed,
+        ports={
+            "normal": OpticalPort(
+                "normal", np.array([0.0, 0.0, 0.0]), np.array([-1.0, 0.0, 0.0])
+            ),
+        },
+        params={
+            "aperture_radius_mm": float(aperture_radius_mm),
+            "split_ratio": float(np.clip(split_ratio, 0.0, 1.0)),
         },
     )
 
@@ -294,7 +361,7 @@ class AxialDistanceConstraint(GeometricConstraint):
         pb = nodes[self.node_b].world_port_position(self.port_b, Tb)
         db = nodes[self.node_b].world_port_direction(self.port_b, Tb)
 
-        if nodes[self.node_a].kind == "mirror" and self.port_a == "normal":
+        if nodes[self.node_a].kind in ("mirror", "slm", "beamsplitter") and self.port_a == "normal":
             axis = -db
         elif self.port_a == "in":
             axis = -da
@@ -341,38 +408,51 @@ class MirrorReflectionConstraint(GeometricConstraint):
         Tout = transforms[self.out_node]
 
         p_in = nodes[self.in_node].world_port_position(self.in_port, Tin)
-        d_in = nodes[self.in_node].world_port_direction(self.in_port, Tin)
+        d_in_port = nodes[self.in_node].world_port_direction(self.in_port, Tin)
         p_m = nodes[self.mirror_node].world_port_position(self.mirror_port, Tm)
         n_m = nodes[self.mirror_node].world_port_direction(self.mirror_port, Tm)
         p_out = nodes[self.out_node].world_port_position(self.out_port, Tout)
         d_out = nodes[self.out_node].world_port_direction(self.out_port, Tout)
 
+        dp_in = p_m - p_in
+        if self.in_port == "normal":
+            # Cascaded reflection from upstream mirror/SLM/BS: incoming ray is the chord p_in -> p_m
+            in_dist = max(float(np.linalg.norm(dp_in)), 1e-9)
+            d_in = dp_in / in_dist
+            dp_in_perp = np.zeros(3, dtype=np.float64)
+        else:
+            d_in = d_in_port
+            dp_in_perp = dp_in - np.dot(dp_in, d_in) * d_in
+
         # Specular reflection direction: d_refl = d_in - 2 (d_in . n_m) n_m
         dot_in_n = float(np.dot(d_in, n_m))
         d_refl = d_in - 2.0 * dot_in_n * n_m
-
-        # 1. Incoming beam center hits mirror center
-        dp_in = p_m - p_in
-        dp_in_perp = dp_in - np.dot(dp_in, d_in) * d_in
+        d_refl = d_refl / max(float(np.linalg.norm(d_refl)), 1e-15)
 
         # 2. Outgoing port center lies on reflected ray
         dp_out = p_out - p_m
         dp_out_perp = dp_out - np.dot(dp_out, d_refl) * d_refl
+        out_dist = max(float(np.linalg.norm(dp_out)), 1e-9)
+        # Keep out_node strictly downstream along +d_refl (never behind mirror)
+        fwd_out_err = 50.0 * max(0.0, 0.1 - float(np.dot(dp_out / out_dist, d_refl)))
 
-        # 3. Outgoing port faces opposite to d_refl (d_out = -d_refl)
-        dir_err = 50.0 * (d_refl + d_out)
+        if self.out_port == "normal":
+            # Oblique incidence onto downstream reflective surface: face incoming d_refl rather than perpendicular
+            dir_err = np.array([50.0 * max(0.0, float(np.dot(d_refl, d_out)) + 0.05)], dtype=np.float64)
+        else:
+            # Outgoing port (.in) aligns collinearly opposite to d_refl (d_out = -d_refl)
+            dir_err = 50.0 * (d_refl + d_out)
 
         # 4. Reflective front face faces against incoming ray (dot_in_n < 0)
         front_err = 50.0 * max(0.0, dot_in_n + 0.05)
 
-        parts = [dp_in_perp, dp_out_perp, dir_err, np.array([front_err], dtype=np.float64)]
+        parts = [dp_in_perp, dp_out_perp, dir_err, np.array([front_err, fwd_out_err], dtype=np.float64)]
         if self.bend_angle_deg is not None:
             cos_target = float(np.cos(np.deg2rad(self.bend_angle_deg)))
             bend_err = 50.0 * (float(np.dot(d_in, d_refl)) - cos_target)
             parts.append(np.array([bend_err], dtype=np.float64))
 
         return self.weight * np.concatenate(parts)
-
 
 @dataclass
 class OpticalSegment:
@@ -387,6 +467,9 @@ class OpticalSegment:
     direction: np.ndarray
     length_mm: float
     incidence_angle_rad: float
+    branch_id: str = "main"
+    branch_power: float = 1.0
+    parent_segment_index: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -399,8 +482,10 @@ class OpticalSegment:
             "direction": self.direction.tolist(),
             "length_mm": float(self.length_mm),
             "incidence_angle_rad": float(self.incidence_angle_rad),
+            "branch_id": self.branch_id,
+            "branch_power": float(self.branch_power),
+            "parent_segment_index": self.parent_segment_index,
         }
-
 
 @dataclass
 class ConstraintSolveReport:
@@ -542,7 +627,9 @@ class OpticalBenchAssembly:
         source_id: str | None = None,
         max_ray_miss_mm: float = 15.0,
     ) -> list[OpticalSegment]:
-        """Trace the chief optical axis from source laser across downstream components."""
+        """Trace chief optical axis (supporting multi-branch beamsplitters) from laser across bench."""
+        from collections import deque
+
         if source_id is None:
             lasers = [nid for nid, n in self.nodes.items() if n.kind == "laser"]
             if not lasers:
@@ -552,22 +639,35 @@ class OpticalBenchAssembly:
         if source_id not in self.nodes:
             raise KeyError(f"Source node '{source_id}' not found.")
 
-        curr_node = self.nodes[source_id]
-        curr_port = "out"
-        p_curr = curr_node.world_port_position(curr_port)
-        d_curr = curr_node.world_port_direction(curr_port)
+        src_node = self.nodes[source_id]
+        p0 = src_node.world_port_position("out")
+        d0 = src_node.world_port_direction("out")
 
-        visited: set[str] = {source_id}
+        # Queue items: (curr_node, curr_port, p_curr, d_curr, branch_id, branch_power, parent_seg_idx, branch_visits)
+        queue: deque[
+            tuple[InstrumentNode, str, np.ndarray, np.ndarray, str, float, int | None, dict[str, int]]
+        ] = deque([(src_node, "out", p0, d0, "main", 1.0, None, {source_id: 1})])
         segments: list[OpticalSegment] = []
+        max_segments = 64
 
-        while True:
+        while queue and len(segments) < max_segments:
+            curr_node, curr_port, p_curr, d_curr, branch_id, branch_power, parent_idx, visits = queue.popleft()
+            if branch_power < 1e-4:
+                continue
+
             best_t = float("inf")
             best_candidate: tuple[str, str, np.ndarray, np.ndarray] | None = None
 
             for nid, node in self.nodes.items():
-                if nid in visited:
+                if nid == curr_node.id:
                     continue
-                entry_port = "normal" if node.kind == "mirror" else "in"
+                max_v = 2 if node.kind == "beamsplitter" else 1
+                if visits.get(nid, 0) >= max_v:
+                    continue
+                is_reflective = node.kind == "mirror" or (
+                    node.kind == "slm" and node.meta.get("geometry_mode") == "reflective"
+                )
+                entry_port = "normal" if (is_reflective or node.kind == "beamsplitter") else "in"
                 if entry_port not in node.ports:
                     continue
                 p_port = node.world_port_position(entry_port)
@@ -586,13 +686,20 @@ class OpticalBenchAssembly:
                     best_candidate = (nid, entry_port, p_port, d_port)
 
             if best_candidate is None:
-                break
+                continue
 
             next_id, next_port, p_next, d_next = best_candidate
-            visited.add(next_id)
-            cos_inc = float(np.clip(np.dot(d_curr, -d_next), -1.0, 1.0))
+            next_visits = dict(visits)
+            next_visits[next_id] = next_visits.get(next_id, 0) + 1
+
+            next_node = self.nodes[next_id]
+            dot_val = float(np.dot(d_curr, -d_next))
+            if next_node.kind == "beamsplitter":
+                dot_val = abs(dot_val)
+            cos_inc = float(np.clip(dot_val, -1.0, 1.0))
             inc_angle = float(np.arccos(cos_inc))
 
+            seg_idx = len(segments)
             segments.append(
                 OpticalSegment(
                     from_node_id=curr_node.id,
@@ -604,23 +711,37 @@ class OpticalBenchAssembly:
                     direction=d_curr.copy(),
                     length_mm=best_t,
                     incidence_angle_rad=inc_angle,
+                    branch_id=branch_id,
+                    branch_power=branch_power,
+                    parent_segment_index=parent_idx,
                 )
             )
 
-            next_node = self.nodes[next_id]
-            if next_node.kind == "mirror":
+            is_next_reflective = next_node.kind == "mirror" or (
+                next_node.kind == "slm" and next_node.meta.get("geometry_mode") == "reflective"
+            )
+            if next_node.kind == "beamsplitter":
+                r_ratio = float(np.clip(next_node.params.get("split_ratio", 0.5), 0.0, 1.0))
+                t_ratio = 1.0 - r_ratio
+                p_bs = next_node.world_port_position("normal")
+                n_bs = next_node.world_port_direction("normal")
+                if t_ratio > 1e-4:
+                    b_t = "T" if branch_id == "main" else f"{branch_id}.T"
+                    queue.append((next_node, "normal", p_bs, d_curr.copy(), b_t, branch_power * t_ratio, seg_idx, dict(next_visits)))
+                if r_ratio > 1e-4:
+                    d_refl = d_curr - 2.0 * float(np.dot(d_curr, n_bs)) * n_bs
+                    d_refl = d_refl / max(float(np.linalg.norm(d_refl)), 1e-15)
+                    b_r = "R" if branch_id == "main" else f"{branch_id}.R"
+                    queue.append((next_node, "normal", p_bs, d_refl, b_r, branch_power * r_ratio, seg_idx, dict(next_visits)))
+            elif is_next_reflective:
                 n_m = next_node.world_port_direction("normal")
-                d_curr = d_curr - 2.0 * float(np.dot(d_curr, n_m)) * n_m
-                d_curr = d_curr / max(float(np.linalg.norm(d_curr)), 1e-15)
-                p_curr = next_node.world_port_position("normal")
-                curr_node = next_node
-                curr_port = "normal"
+                d_refl = d_curr - 2.0 * float(np.dot(d_curr, n_m)) * n_m
+                d_refl = d_refl / max(float(np.linalg.norm(d_refl)), 1e-15)
+                p_m = next_node.world_port_position("normal")
+                queue.append((next_node, "normal", p_m, d_refl, branch_id, branch_power, seg_idx, next_visits))
             elif "out" in next_node.ports:
-                p_curr = next_node.world_port_position("out")
-                d_curr = next_node.world_port_direction("out")
-                curr_node = next_node
-                curr_port = "out"
-            else:
-                break
+                p_out = next_node.world_port_position("out")
+                d_out = next_node.world_port_direction("out")
+                queue.append((next_node, "out", p_out, d_out, branch_id, branch_power, seg_idx, next_visits))
 
         return segments

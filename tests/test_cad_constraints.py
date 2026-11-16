@@ -106,3 +106,75 @@ def test_overconstrained_conflict_detection_and_missing_port() -> None:
     report = assembly.solve_constraints()
     assert report.converged is False
     assert len(report.conflicting_constraints) >= 1
+
+
+def test_beamsplitter_dual_arm_and_aperture_constraints() -> None:
+    from optilab.cad.constraints import make_aperture, make_beamsplitter
+    from optilab.sim.gaussian import propagate_gaussian_workbench
+
+    asm = OpticalBenchAssembly()
+    asm.add_node(make_laser_source("laser", pose=Pose6D(0.0, 0.0, 100.0), fixed=True))
+    asm.add_node(make_beamsplitter("bs1", split_ratio=0.35, pose=Pose6D(105.0, 4.0, 100.0, rz=-math.pi / 4.0)))
+    asm.add_node(make_aperture("ap_t", aperture_radius_mm=3.0, pose=Pose6D(180.0, 2.0, 100.0)))
+    asm.add_node(make_camera("cam_t", pose=Pose6D(260.0, -3.0, 100.0)))
+    asm.add_node(make_camera("cam_r", pose=Pose6D(100.0, 120.0, 100.0, rz=math.pi / 2.0)))
+
+    for nid in ["bs1", "ap_t", "cam_t", "cam_r"]:
+        asm.add_constraint(TablePlaneConstraint(nid, height_mm=100.0))
+
+    asm.add_constraint(MirrorReflectionConstraint("laser", "out", "bs1", "normal", "cam_r", "in", bend_angle_deg=90.0))
+    asm.add_constraint(AxialDistanceConstraint("laser", "out", "bs1", "normal", distance_mm=100.0))
+    asm.add_constraint(AxialDistanceConstraint("bs1", "normal", "cam_r", "in", distance_mm=120.0))
+    asm.add_constraint(CoaxialConstraint("laser", "out", "ap_t", "in"))
+    asm.add_constraint(AxialDistanceConstraint("bs1", "normal", "ap_t", "in", distance_mm=80.0))
+    asm.add_constraint(CoaxialConstraint("ap_t", "out", "cam_t", "in"))
+    asm.add_constraint(AxialDistanceConstraint("ap_t", "out", "cam_t", "in", distance_mm=70.0))
+
+    report = asm.solve_constraints()
+    assert report.converged is True
+    assert report.max_residual < 1e-7
+
+    segs = asm.trace_optical_axis()
+    branches = {(s.to_node_id, s.branch_id): s.branch_power for s in segs}
+    assert abs(branches[("cam_r", "R")] - 0.35) < 1e-6
+    assert abs(branches[("cam_t", "T")] - 0.65) < 1e-6
+
+    gauss = propagate_gaussian_workbench(asm, sample_points_per_segment=6)
+    cam_r_rep = next(r for r in gauss.component_reports if r.node_id == "cam_r")
+    cam_t_rep = next(r for r in gauss.component_reports if r.node_id == "cam_t")
+    assert abs(cam_r_rep.state_after.power_transmission - 0.35) < 1e-3
+    assert cam_t_rep.state_after.power_transmission <= 0.65 + 1e-6
+
+
+def test_cascaded_oblique_mirror_and_reflective_slm_solve() -> None:
+    from optilab.cad.constraints import make_slm
+
+    asm = OpticalBenchAssembly()
+    asm.add_node(make_laser_source("laser1", pose=Pose6D(100.0, 100.0, 100.0, rz=math.pi), fixed=True))
+    asm.add_node(make_mirror("m1", pose=Pose6D(-375.0, 100.0, 100.0, rz=3.06)))
+    asm.add_node(make_slm("slm1", pose=Pose6D(125.0, 50.0, 100.0, rz=0.0), fixed=True, geometry_mode="reflective"))
+    asm.add_node(make_thin_lens("lens1", focal_length_mm=100.0, pose=Pose6D(-84.0, 26.0, 100.0, rz=-3.12)))
+    asm.add_node(make_camera("cam1", pose=Pose6D(-184.0, 24.0, 100.0, rz=-3.12)))
+
+    for nid in ["m1", "lens1", "cam1"]:
+        asm.add_constraint(TablePlaneConstraint(nid, height_mm=100.0))
+    asm.add_constraint(AxialDistanceConstraint("laser1", "out", "m1", "normal", distance_mm=475.0))
+    asm.add_constraint(MirrorReflectionConstraint("laser1", "out", "m1", "normal", "slm1", "normal"))
+    asm.add_constraint(MirrorReflectionConstraint("m1", "normal", "slm1", "normal", "lens1", "in"))
+    asm.add_constraint(AxialDistanceConstraint("slm1", "normal", "lens1", "in", distance_mm=210.0))
+    asm.add_constraint(CoaxialConstraint("lens1", "out", "cam1", "in"))
+    asm.add_constraint(AxialDistanceConstraint("lens1", "out", "cam1", "in", distance_mm=100.0))
+
+    report = asm.solve_constraints()
+    assert report.converged is True
+    assert report.max_residual < 1e-8
+    assert report.dof_remaining == 0
+
+    segs = asm.trace_optical_axis()
+    assert [(s.from_node_id, s.to_node_id) for s in segs] == [
+        ("laser1", "m1"),
+        ("m1", "slm1"),
+        ("slm1", "lens1"),
+        ("lens1", "cam1"),
+    ]
+    assert abs(segs[2].incidence_angle_rad) < 1e-6

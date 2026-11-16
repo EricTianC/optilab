@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { COMPONENT_REGISTRY, getWorldPort2D } from "../domain/registry";
+import { COMPONENT_REGISTRY, getNodePorts, getWorldPort2D } from "../domain/registry";
 import { wavelengthToColor, type ConstraintSpecDTO, type InstrumentNodeDTO } from "../domain/types";
 import { useOpticalBenchStore } from "../store/useOpticalBenchStore";
 
@@ -18,6 +18,7 @@ interface PendingPortPick {
 
 export const Schematic2DCanvas: React.FC = () => {
   const {
+    workflowStage,
     project,
     activeTool,
     placingKind,
@@ -30,6 +31,7 @@ export const Schematic2DCanvas: React.FC = () => {
     beamSamples,
     solveReport,
     toleranceReport,
+    triageReport,
     selectNode,
     selectConstraint,
     placeComponent,
@@ -38,11 +40,13 @@ export const Schematic2DCanvas: React.FC = () => {
     commitNodeDrag,
     addCoaxialConstraint,
     addAxialDistanceConstraint,
+    addMirrorReflectionConstraint,
     updateConstraintDistance,
     setTool,
     setSnapToGrid,
     setShowMechanicalFootprint,
   } = useOpticalBenchStore();
+  const isDesignStage = workflowStage === "design";
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -64,9 +68,13 @@ export const Schematic2DCanvas: React.FC = () => {
     offsetY: number;
   } | null>(null);
 
-  const [pendingPort, setPendingPort] = useState<PendingPortPick | null>(null);
+  const [pendingPorts, setPendingPorts] = useState<PendingPortPick[]>([]);
   const [hoveredPort, setHoveredPort] = useState<{ nodeId: string; portName: string } | null>(null);
   const [cursorWorld, setCursorWorld] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+
+  useEffect(() => {
+    setPendingPorts([]);
+  }, [activeTool]);
 
   const [editingDim, setEditingDim] = useState<{
     constraintId: string;
@@ -90,10 +98,6 @@ export const Schematic2DCanvas: React.FC = () => {
     return () => ro.disconnect();
   }, []);
 
-  // Reset pending port when tool changes
-  useEffect(() => {
-    setPendingPort(null);
-  }, [activeTool]);
 
   const fitView = useCallback(() => {
     if (project.nodes.length === 0) {
@@ -256,32 +260,44 @@ export const Schematic2DCanvas: React.FC = () => {
   const laserNode = project.nodes.find((n) => n.kind === "laser");
   const beamColor = wavelengthToColor(laserNode?.params.wavelength_nm ?? 632.8);
 
-  // Build 2D Gaussian beam envelope polygon in SVG coordinates
-  const beamPolygonPoints = useMemo(() => {
-    if (beamSamples.length < 2) return "";
-    const topPts: string[] = [];
-    const botPts: string[] = [];
-    for (let i = 0; i < beamSamples.length; i++) {
-      const s = beamSamples[i];
-      const prev = beamSamples[Math.max(0, i - 1)];
-      const next = beamSamples[Math.min(beamSamples.length - 1, i + 1)];
-      let tx = next.position_mm[0] - prev.position_mm[0];
-      let ty = next.position_mm[1] - prev.position_mm[1];
-      const len = Math.hypot(tx, ty) || 1;
-      tx /= len;
-      ty /= len;
-      const nx = -ty;
-      const ny = tx;
-      // Exaggerate spot radius visually (3.5x) so waist waisting is readable
-      const rVis = Math.max(s.wx_mm * 3.5, 0.8);
-      const pTop = worldToScreen(s.position_mm[0] + nx * rVis, s.position_mm[1] + ny * rVis);
-      const pBot = worldToScreen(s.position_mm[0] - nx * rVis, s.position_mm[1] - ny * rVis);
-      topPts.push(`${pTop.sx.toFixed(1)},${pTop.sy.toFixed(1)}`);
-      botPts.unshift(`${pBot.sx.toFixed(1)},${pBot.sy.toFixed(1)}`);
+  // Build 2D Gaussian beam envelope polygons grouped by optical branch
+  const beamBranchPolygons = useMemo(() => {
+    if (beamSamples.length < 2) return [] as Array<{ id: string; points: string }>;
+    const groups: Array<{ branchId: string; items: typeof beamSamples }> = [];
+    for (const s of beamSamples) {
+      const bid = s.branch_id ?? "main";
+      const last = groups[groups.length - 1];
+      if (!last || last.branchId !== bid) {
+        groups.push({ branchId: bid, items: [s] });
+      } else {
+        last.items.push(s);
+      }
     }
-    return [...topPts, ...botPts].join(" ");
+    return groups
+      .filter((g) => g.items.length >= 2)
+      .map((g, gIdx) => {
+        const topPts: string[] = [];
+        const botPts: string[] = [];
+        for (let i = 0; i < g.items.length; i++) {
+          const s = g.items[i];
+          const prev = g.items[Math.max(0, i - 1)];
+          const next = g.items[Math.min(g.items.length - 1, i + 1)];
+          let tx = next.position_mm[0] - prev.position_mm[0];
+          let ty = next.position_mm[1] - prev.position_mm[1];
+          const len = Math.hypot(tx, ty) || 1;
+          tx /= len;
+          ty /= len;
+          const nx = -ty;
+          const ny = tx;
+          const rVis = Math.max(s.wx_mm * 3.5, 0.8);
+          const pTop = worldToScreen(s.position_mm[0] + nx * rVis, s.position_mm[1] + ny * rVis);
+          const pBot = worldToScreen(s.position_mm[0] - nx * rVis, s.position_mm[1] - ny * rVis);
+          topPts.push(`${pTop.sx.toFixed(1)},${pTop.sy.toFixed(1)}`);
+          botPts.unshift(`${pBot.sx.toFixed(1)},${pBot.sy.toFixed(1)}`);
+        }
+        return { id: `${g.branchId}_${gIdx}`, points: [...topPts, ...botPts].join(" ") };
+      });
   }, [beamSamples, worldToScreen]);
-
   // Build 3-sigma tolerance jitter envelope polygon when enabled
   const tolerancePolygonPoints = useMemo(() => {
     if (!showToleranceBand || !toleranceReport || toleranceReport.envelope_3sigma.length < 2) {
@@ -370,7 +386,7 @@ export const Schematic2DCanvas: React.FC = () => {
       if (panState.isLeftCandidate && !panState.moved) {
         selectNode(null);
         selectConstraint(null);
-        setPendingPort(null);
+        setPendingPorts([]);
       }
       setPanState(null);
     }
@@ -398,31 +414,57 @@ export const Schematic2DCanvas: React.FC = () => {
     e.stopPropagation();
     const wp = getWorldPort2D(node, portName);
     if (!wp) return;
+    const pick: PendingPortPick = { nodeId: node.id, portName, x: wp.x, y: wp.y };
+
+    if (activeTool === "reflect") {
+      if (pendingPorts.length === 0) {
+        setPendingPorts([pick]);
+      } else if (pendingPorts.length === 1) {
+        if (pendingPorts[0].nodeId === node.id) return;
+        setPendingPorts([pendingPorts[0], pick]);
+      } else {
+        const [p0, p1] = pendingPorts;
+        if (node.id !== p1.nodeId && node.id !== p0.nodeId) {
+          addMirrorReflectionConstraint(
+            p0.nodeId,
+            p0.portName,
+            p1.nodeId,
+            p1.portName,
+            node.id,
+            portName,
+            null
+          );
+        }
+        setPendingPorts([]);
+        setTool("select");
+      }
+      return;
+    }
 
     if (activeTool === "connect_coaxial" || activeTool === "dimension") {
-      if (!pendingPort) {
-        setPendingPort({ nodeId: node.id, portName, x: wp.x, y: wp.y });
+      if (pendingPorts.length === 0) {
+        setPendingPorts([pick]);
       } else {
-        if (pendingPort.nodeId !== node.id) {
+        const p0 = pendingPorts[0];
+        if (p0.nodeId !== node.id) {
           if (activeTool === "connect_coaxial") {
-            addCoaxialConstraint(pendingPort.nodeId, pendingPort.portName, node.id, portName);
+            addCoaxialConstraint(p0.nodeId, p0.portName, node.id, portName);
           } else {
-            const dist = Math.hypot(wp.x - pendingPort.x, wp.y - pendingPort.y);
+            const dist = Math.hypot(wp.x - p0.x, wp.y - p0.y);
             addAxialDistanceConstraint(
-              pendingPort.nodeId,
-              pendingPort.portName,
+              p0.nodeId,
+              p0.portName,
               node.id,
               portName,
               Math.max(10, dist)
             );
           }
         }
-        setPendingPort(null);
+        setPendingPorts([]);
         setTool("select");
       }
     }
   };
-
   const renderComponentSymbol = (node: InstrumentNodeDTO) => {
     const meta = COMPONENT_REGISTRY[node.kind];
     const isSelected = node.id === selectedNodeId;
@@ -582,22 +624,78 @@ export const Schematic2DCanvas: React.FC = () => {
 
           {node.kind === "slm" && (
             <g>
+              {node.geometry_mode === "reflective" ? (
+                <>
+                  <line x1={0} y1={-apR * s} x2={0} y2={apR * s} stroke="#7c3aed" strokeWidth={2.6} />
+                  {[-0.8, -0.4, 0, 0.4, 0.8].map((frac, idx) => (
+                    <line
+                      key={idx}
+                      x1={0}
+                      y1={frac * apR * s}
+                      x2={4 * s}
+                      y2={(frac - 0.18) * apR * s}
+                      stroke="#7c3aed"
+                      strokeWidth={1.2}
+                    />
+                  ))}
+                </>
+              ) : (
+                <>
+                  <rect
+                    x={-4 * s}
+                    y={-apR * s}
+                    width={8 * s}
+                    height={apR * 2 * s}
+                    fill="rgba(124, 58, 237, 0.14)"
+                    stroke="#7c3aed"
+                    strokeWidth={1.6}
+                  />
+                  <line x1={0} y1={-apR * s} x2={0} y2={apR * s} stroke={stroke} strokeDasharray="2 2" strokeWidth={1.2} />
+                </>
+              )}
+            </g>
+          )}
+
+          {node.kind === "beamsplitter" && (
+            <g>
               <rect
-                x={-4 * s}
+                x={-2.5 * s}
                 y={-apR * s}
-                width={8 * s}
+                width={5 * s}
                 height={apR * 2 * s}
-                fill="rgba(124, 58, 237, 0.14)"
-                stroke="#7c3aed"
-                strokeWidth={1.6}
+                fill="rgba(56, 189, 248, 0.25)"
+                stroke="#0284c7"
+                strokeWidth={1.8}
               />
-              <line x1={0} y1={-apR * s} x2={0} y2={apR * s} stroke={stroke} strokeDasharray="2 2" strokeWidth={1.2} />
+              <line x1={0} y1={-apR * s} x2={0} y2={apR * s} stroke="#0369a1" strokeDasharray="3 2" strokeWidth={1.4} />
+            </g>
+          )}
+
+          {node.kind === "aperture" && (
+            <g>
+              <line x1={0} y1={-Math.max(apR + 8, 16) * s} x2={0} y2={-apR * s} stroke="#0f766e" strokeWidth={3} />
+              <line x1={0} y1={apR * s} x2={0} y2={Math.max(apR + 8, 16) * s} stroke="#0f766e" strokeWidth={3} />
+              <line x1={-3 * s} y1={-apR * s} x2={3 * s} y2={-apR * s} stroke="#0f766e" strokeWidth={1.8} />
+              <line x1={-3 * s} y1={apR * s} x2={3 * s} y2={apR * s} stroke="#0f766e" strokeWidth={1.8} />
             </g>
           )}
 
         </g>
 
         {/* Crisp engineering schematic text tag (non-rotated for readability) */}
+        {!isDesignStage && (() => {
+          const sc = triageReport?.surface_clearances?.find((c) => c.node_id === node.id);
+          if (!sc || sc.clipping_loss <= 0.02) return null;
+          return (
+            <circle
+              r={Math.max(apR, 10) * s + 7}
+              fill="none"
+              stroke="#dc2626"
+              strokeWidth={2}
+              strokeDasharray="4 2"
+            />
+          );
+        })()}
         <g transform={`translate(0, ${-Math.max(apR, 12) * s - 12})`}>
           <rect
             x={-36}
@@ -619,6 +717,11 @@ export const Schematic2DCanvas: React.FC = () => {
             {node.id}
             {node.kind === "lens" ? ` f=${node.params.focal_length_mm ?? 100}` : ""}
             {node.fixed ? " [固]" : ""}
+            {!isDesignStage && (() => {
+              const es = node.error_spec;
+              const mag = Math.hypot(es?.dx_mm ?? 0, es?.dy_mm ?? 0, es?.dz_mm ?? 0);
+              return mag > 1e-3 ? ` Δ${mag.toFixed(2)}mm` : "";
+            })()}
           </text>
         </g>
       </g>
@@ -653,7 +756,7 @@ export const Schematic2DCanvas: React.FC = () => {
 
     return (
       <g
-        key={c.id}
+        key={c.id || `dim_${idx}`}
         style={{ cursor: "pointer" }}
         onMouseDown={(e) => {
           e.stopPropagation();
@@ -741,11 +844,10 @@ export const Schematic2DCanvas: React.FC = () => {
           <polygon points={tolerancePolygonPoints} fill="#f59e0b" fillOpacity={0.22} stroke="#d97706" strokeDasharray="3 2" strokeWidth={0.8} />
         )}
 
-        {/* 2D Gaussian beam envelope */}
-        {beamPolygonPoints && (
-          <polygon points={beamPolygonPoints} fill={beamColor} fillOpacity={0.14} />
-        )}
-        {/* Optical axis ray centerline segments */}
+        {/* 2D Gaussian beam envelopes per branch */}
+        {beamBranchPolygons.map((poly) => (
+          <polygon key={poly.id} points={poly.points} fill={beamColor} fillOpacity={0.14} />
+        ))}
         {segments.map((seg, i) => {
           const p1 = worldToScreen(seg.start_mm[0], seg.start_mm[1]);
           const p2 = worldToScreen(seg.end_mm[0], seg.end_mm[1]);
@@ -762,8 +864,8 @@ export const Schematic2DCanvas: React.FC = () => {
           );
         })}
 
-        {/* Coaxial constraint links */}
-        {project.constraints.map((c) => {
+        {/* Coaxial constraint links (Design stage only) */}
+        {isDesignStage && project.constraints.map((c, idx) => {
           if (c.type !== "coaxial") return null;
           const na = project.nodes.find((n) => n.id === c.node_a);
           const nb = project.nodes.find((n) => n.id === c.node_b);
@@ -776,7 +878,7 @@ export const Schematic2DCanvas: React.FC = () => {
           const isSel = c.id === selectedConstraintId;
           return (
             <line
-              key={c.id}
+              key={c.id || `coax_${idx}`}
               x1={s1.sx}
               y1={s1.sy}
               x2={s2.sx}
@@ -793,17 +895,48 @@ export const Schematic2DCanvas: React.FC = () => {
           );
         })}
 
-        {/* Smart Dimensions */}
-        {project.constraints.map((c, idx) => renderSmartDimensions(c, idx))}
+        {/* Mirror reflection constraint links (Design stage only) */}
+        {isDesignStage && project.constraints.map((c, idx) => {
+          if (c.type !== "mirror_reflection") return null;
+          const nIn = project.nodes.find((n) => n.id === c.in_node);
+          const nMir = project.nodes.find((n) => n.id === c.mirror_node);
+          const nOut = project.nodes.find((n) => n.id === c.out_node);
+          if (!nIn || !nMir || !nOut) return null;
+          const pIn = getWorldPort2D(nIn, c.in_port);
+          const pMir = getWorldPort2D(nMir, c.mirror_port);
+          const pOut = getWorldPort2D(nOut, c.out_port);
+          if (!pIn || !pMir || !pOut) return null;
+          const sIn = worldToScreen(pIn.x, pIn.y);
+          const sMir = worldToScreen(pMir.x, pMir.y);
+          const sOut = worldToScreen(pOut.x, pOut.y);
+          const isSel = c.id === selectedConstraintId;
+          return (
+            <polyline
+              key={c.id || `refl_${idx}`}
+              fill="none"
+              points={`${sIn.sx},${sIn.sy} ${sMir.sx},${sMir.sy} ${sOut.sx},${sOut.sy}`}
+              stroke={!c.enabled ? "#cbd5e1" : isSel ? "#2563eb" : "#d97706"}
+              strokeWidth={isSel ? 2.2 : 1.2}
+              strokeDasharray="6 3"
+              style={{ cursor: "pointer" }}
+              onMouseDown={(e) => {
+                e.stopPropagation();
+                selectConstraint(c.id);
+              }}
+            />
+          );
+        })}
 
+        {/* Smart Dimensions (Design stage only) */}
+        {isDesignStage && project.constraints.map((c, idx) => renderSmartDimensions(c, idx))}
         {/* Optical Component Symbols */}
         {project.nodes.map((n) => renderComponentSymbol(n))}
 
-        {/* Dedicated Top-Most Port Picking Layer (visually separated along port direction in W/D modes) */}
-        {project.nodes.map((node) => {
+        {/* Dedicated Top-Most Port Picking Layer (Design stage only) */}
+        {isDesignStage && project.nodes.map((node) => {
           const meta = COMPONENT_REGISTRY[node.kind];
-          const portMode = activeTool === "connect_coaxial" || activeTool === "dimension";
-          return meta.ports.map((pt) => {
+          const portMode = activeTool === "connect_coaxial" || activeTool === "dimension" || activeTool === "reflect";
+          return getNodePorts(node).map((pt) => {
             const wp = getWorldPort2D(node, pt.name);
             if (!wp) return null;
             const base = worldToScreen(wp.x, wp.y);
@@ -811,9 +944,8 @@ export const Schematic2DCanvas: React.FC = () => {
             // Screen Y is inverted relative to world Y
             const hx = base.sx + wp.dx * offsetPx;
             const hy = base.sy - wp.dy * offsetPx;
-            const isActive = pendingPort?.nodeId === node.id && pendingPort?.portName === pt.name;
+            const isActive = pendingPorts.some((p) => p.nodeId === node.id && p.portName === pt.name);
             const isHovered = hoveredPort?.nodeId === node.id && hoveredPort?.portName === pt.name;
-
             return (
               <g
                 key={`${node.id}.${pt.name}`}
@@ -874,18 +1006,22 @@ export const Schematic2DCanvas: React.FC = () => {
           });
         })}
         {/* Rubber-band preview when wiring ports */}
-        {pendingPort && (
-          <line
-            x1={worldToScreen(pendingPort.x, pendingPort.y).sx}
-            y1={worldToScreen(pendingPort.x, pendingPort.y).sy}
-            x2={worldToScreen(cursorWorld.x, cursorWorld.y).sx}
-            y2={worldToScreen(cursorWorld.x, cursorWorld.y).sy}
-            stroke="#2563eb"
+        {pendingPorts.length > 0 && (
+          <polyline
+            fill="none"
+            pointerEvents="none"
+            points={[
+              ...pendingPorts.map((p) => {
+                const sp = worldToScreen(p.x, p.y);
+                return `${sp.sx},${sp.sy}`;
+              }),
+              `${worldToScreen(cursorWorld.x, cursorWorld.y).sx},${worldToScreen(cursorWorld.x, cursorWorld.y).sy}`,
+            ].join(" ")}
+            stroke={activeTool === "reflect" ? "#d97706" : "#2563eb"}
             strokeWidth={1.8}
             strokeDasharray="4 3"
           />
         )}
-
         {/* Ghost footprint when placing new component */}
         {activeTool === "place" && placingKind && (
           <g
@@ -965,6 +1101,30 @@ export const Schematic2DCanvas: React.FC = () => {
         </form>
       )}
 
+
+      {activeTool === "reflect" && (
+        <div
+          style={{
+            position: "absolute",
+            top: 10,
+            left: 10,
+            padding: "4px 10px",
+            borderRadius: 4,
+            border: "1px solid #fcd34d",
+            background: "rgba(255, 251, 235, 0.96)",
+            color: "#92400e",
+            fontSize: 11.5,
+            fontWeight: 600,
+            pointerEvents: "none",
+          }}
+        >
+          {pendingPorts.length === 0
+            ? "反射折转 (M)：① 点击上游入射端口 (如 laser1.out)"
+            : pendingPorts.length === 1
+              ? `反射折转 (M)：② 点击反射面端口 (如 m1.normal / slm1.normal) [已选 ${pendingPorts[0].nodeId}.${pendingPorts[0].portName}]`
+              : `反射折转 (M)：③ 点击下游接收端口 (如 lens1.in / slm1.normal) [已选 → ${pendingPorts[1].nodeId}.${pendingPorts[1].portName}]`}
+        </div>
+      )}
       {/* Top-right 2D Canvas View Options */}
       <div
         style={{
@@ -1040,12 +1200,21 @@ export const Schematic2DCanvas: React.FC = () => {
         <span>孔距 {project.bench.gridPitchMm}mm</span>
         {activeTool === "connect_coaxial" && (
           <span style={{ color: "#2563eb", fontWeight: 600 }}>
-            {pendingPort ? `已选 ${pendingPort.nodeId}.${pendingPort.portName}，点击目标端口` : "点击起始端口"}
+            {pendingPorts[0] ? `已选 ${pendingPorts[0].nodeId}.${pendingPorts[0].portName}，点击目标端口` : "点击起始端口"}
           </span>
         )}
         {activeTool === "dimension" && (
           <span style={{ color: "#2563eb", fontWeight: 600 }}>
-            {pendingPort ? `已选 ${pendingPort.nodeId}.${pendingPort.portName}，点击另一端口` : "依次点击两端口"}
+            {pendingPorts[0] ? `已选 ${pendingPorts[0].nodeId}.${pendingPorts[0].portName}，点击另一端口` : "依次点击两端口"}
+          </span>
+        )}
+        {activeTool === "reflect" && (
+          <span style={{ color: "#d97706", fontWeight: 600 }}>
+            {pendingPorts.length === 0
+              ? "① 点击入射端口"
+              : pendingPorts.length === 1
+                ? `② 点击反射面 (${pendingPorts[0].nodeId}→?)`
+                : `③ 点击下游端口 (${pendingPorts[0].nodeId}→${pendingPorts[1].nodeId}→?)`}
           </span>
         )}
       </div>
@@ -1066,11 +1235,21 @@ export const Schematic2DCanvas: React.FC = () => {
             fontWeight: 600,
           }}
         >
-          {solveReport.converged
-            ? solveReport.dof_remaining === 0
-              ? `完全约束 · DoF 0/${solveReport.dof_total}`
-              : `欠约束 · 剩余 ${solveReport.dof_remaining}/${solveReport.dof_total} DoF`
-            : `过约束冲突 · 残差 ${solveReport.max_residual.toExponential(1)}`}
+          {!isDesignStage
+            ? `名义位姿已锁定 · 分诊: ${
+                triageReport?.has_beam
+                  ? triageReport.overall_status === "action_required"
+                    ? `必调 ${triageReport.summary.human_must_count}`
+                    : triageReport.overall_status === "compensable"
+                      ? `SLM可吸收 ${triageReport.summary.slm_absorbable_count}`
+                      : "就绪"
+                  : "无光束"
+              }`
+            : solveReport.converged
+              ? solveReport.dof_remaining === 0
+                ? `完全约束 · DoF 0/${solveReport.dof_total}`
+                : `欠约束 · 剩余 ${solveReport.dof_remaining}/${solveReport.dof_total} DoF`
+              : `过约束冲突 · 残差 ${solveReport.max_residual.toExponential(1)}`}
         </div>
       )}
     </div>

@@ -1,10 +1,19 @@
-"""Part 2: Ideal Gaussian ABCD/q and PyTorch differentiable diffraction simulation."""
+"""Part 2: Ideal Gaussian ABCD/q, Tolerance, Camera, and PyTorch Differentiable Diffraction."""
 
 from optilab.sim.diffraction import (
+    ApertureOp,
+    CustomWavefrontOp,
+    FreeSpaceBLASMOp,
+    ThinLensOp,
     WavefieldGrid,
+    WavefrontOperator,
     angular_spectrum_propagate,
     apply_thin_lens,
     apply_zernike_aberration,
+    compute_autograd_jacobian,
+    compute_intensity_metrics,
+    pilot_frft_2d,
+    synthesize_phase_layers_torch,
     zernike_basis,
 )
 from optilab.sim.gaussian import (
@@ -30,21 +39,29 @@ from optilab.sim.tolerance import (
 )
 
 __all__ = [
+    "ApertureOp",
     "BeamSamplePoint",
     "ComponentBeamReport",
+    "CustomWavefrontOp",
+    "FreeSpaceBLASMOp",
     "GaussianBeamState",
     "GaussianSimulationResult",
+    "ThinLensOp",
     "WavefieldGrid",
+    "WavefrontOperator",
     "abcd_propagate_q",
     "angular_spectrum_propagate",
     "apply_thin_lens",
     "apply_zernike_aberration",
     "complex_q_from_waist",
+    "compute_autograd_jacobian",
+    "compute_intensity_metrics",
     "curvature_radius_mm",
     "divergence_half_angle_rad",
+    "pilot_frft_2d",
     "propagate_gaussian_workbench",
-    "rayleigh_range_mm",
     "spot_radius_mm",
+    "synthesize_phase_layers_torch",
     "waist_offset_mm",
     "waist_radius_mm",
     "zernike_basis",
