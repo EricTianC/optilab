@@ -17,20 +17,22 @@
                                     | REST (JSON) + WebSocket (ArrayBuffer)
 +-----------------------------------v-----------------------------------+
 |  通信与状态同步层 (Backend API & Orchestration)                        |
-|  FastAPI + Pydantic v2 + Uvicorn                                      |
-|  - /api/v1/cad/solve       : SE(3) 几何约束求解与光路拓扑提取           |
-|  - /api/v1/sim/gaussian    : 双主截面高斯光束 ABCD/q 传输计算           |
-|  - /api/v1/twin/optimize-slm: SLM+Camera 可微补偿优化与标定            |
+|  FastAPI + Pydantic v2 + Uvicorn + WebSocket + MCP JSON-RPC 2.0         |
+|  - /api/v1/cad/solve, /sim/gaussian : 无状态 SE(3) 求解与高斯模拟       |
+|  - /api/v1/session/*, /session/ws   : Lightroom 三阶段权威会话与同步    |
+|  - /api/v1/hardware/*, /calibrate-probes, /synthesize-target : 虚实闭环  |
+|  - /api/v1/mcp                      : 协同 Agent MCP 工具端点           |
 +-----------------------------------+-----------------------------------+
                                     | In-Process Tensor & Array Interop
 +-----------------------------------v-----------------------------------+
-|  核心计算内核层 (Physics & Geometry Kernel)                            |
+|  核心计算内核层 (Physics, Devices & Twin Kernel)                       |
 |  1. CAD 约束内核 (optilab.core.se3 + optilab.cad.constraints)         |
-|     - SE(3) 李群/李代数刚体运动学 + SciPy TRF/LM 非线性最小二乘求解器    |
-|  2. 理想模拟内核 (optilab.sim.gaussian + optilab.sim.diffraction)      |
-|     - 像散三维高斯复参数 q 追踪 + PyTorch 可微带限角谱法 (BL-ASM)       |
-|  3. 数字孪生与优化内核 (optilab.twin.error_model + slm_camera)         |
-|     - 自动微分雅可比灵敏度、蒙特卡洛公差分析、STE SLM 量化与闭环优化      |
+|     - SE(3) 李群/李代数刚体运动学 + SciPy TRF + 多支路 DAG 光轴追踪      |
+|  2. 理想模拟内核 (optilab.sim.gaussian + diffraction + camera_sim)     |
+|     - 像散三维高斯复参数 q + 可微 BL-ASM/Scaled-FrFT + 精确像素积分相机  |
+|  3. 器件与孪生优化内核 (optilab.devices.* + optilab.twin.*)            |
+|     - SLMDevice 图层栈、HardwareBridgeManager、compile_bench_wavefront、 |
+|       analyze_alignment_triage 四级物理分诊、探针反演与目标波前优化      |
 +-----------------------------------------------------------------------+
 ```
 
@@ -175,14 +177,19 @@ $$
 在完成核心三闭环原型后，系统面向工业化桌面交互与人机/Agent 协同进一步演进为以下落地形态：
 
 1. **浅灰工程风双视图工作台（2D 原理图为主 + 3D 装配体为辅）**：
-   - **2D 俯视原理图（`Schematic2DCanvas`）**：Canvas2D 渲染 25 mm / 25.4 mm 螺孔阵列 + SVG 矢量光学符号；支持空白处左键/右键拖拽平移、`F` 键居中适配视野、`W` 共轴连线（端口句柄沿方向外引 22 px 防重叠）、`D` 智能尺寸及双击原地改距。
+   - **2D 俯视原理图（`Schematic2DCanvas`）**：Canvas2D 渲染 25 mm / 25.4 mm 螺孔阵列 + SVG 矢量光学符号；支持空白处左键/右键拖拽平移、`F` 键居中适配视野、`W` 共轴连线（端口句柄沿方向外引 22 px 防重叠）、`D` 智能尺寸及双击原地改距、`M` 反射配合。
    - **3D 装配体视口（`OpticalBenchCanvas`）**：浅灰工作室光照与双曲面 Gaussian 包络，与 2D 共用同一构型。
-   - **底部分析抽屉（`AnalysisDrawer`）**：集成 `w(z)` 剖面（极值标注 + 悬浮十字准线读数）、元件端口指标表、台面最近 M6 螺孔 BOM 表、**Phase A 公差灵敏度**（Tornado 排行 + 蒙特卡洛靶面散点 + 2D $3\sigma$ 包络）与**相机成像模拟**（2D ADU 热力图 + 1D 过中心剖面 + 饱和/SNR/二阶矩测量偏差）。
-2. **名义 CAD 与误差层正交分离**：
-   - `node.pose` 仅表达理想装配构型；安装偏置与公差带存放在 `node.error_spec` 中，在 `optilab.sim.tolerance` 与 `optilab.sim.camera_sim` 中做增广矩阵传播与传感器观测退化。
-3. **共享工程会话与多 Agent 协同（`SharedProjectSession` + WS + MCP）**：
-   - 服务端托管工程状态、60 步撤销栈与 `.optilab_projects/*.optilab.json` 持久化（支持新建空白/模板工程、重命名、另存副本、打开、删除）；
-   - 提供原子 REST 端点、实时 WebSocket 广播（`/api/v1/session/ws`）及标准 MCP JSON-RPC 2.0 工具端点（`/api/v1/mcp`）。
-4. **已确认的演进待办（Roadmap）**：
-   - 光路拓扑由单链扩展为含 `BS`/`PBS` 的有向无环图（DAG）；
-   - 补齐 SLM `透射式/反射式` 与 `相位型/振幅型` 分类，并将 `optilab.twin` 可微衍射/SLM 闭环与当前 CAD 实时图编译打通。
+   - **底部分析抽屉（`AnalysisDrawer`）**：集成 `w(z)` 剖面（极值标注 + 悬浮十字准线读数）、元件端口指标表、台面最近 M6 螺孔 BOM 表、**Phase A 公差灵敏度**（Tornado 排行 + 蒙特卡洛靶面散点 + 2D $3\sigma$ 包络）与**相机成像模拟**（支持 `gaussian` / `diffraction` 引擎、`auto_roi`/`full_sensor`/`pixel_1to1`/`custom_fov`/`woi` 视场、2D ADU 热力图、1x/2x/4x 放大镜模态框及大帧二进制流拉取）。
+2. **Lightroom 式非破坏性三阶段实验工作流（`design` → `align` → `live`）**：
+   - `design`（设计态）编辑名义位姿 `node.pose` 与几何配合约束；进入 `align`（装调态）或 `live`（联机态）后自动冻结名义 CAD 几何，仅允许调整 `node.error_spec` 与 SLM/相机调控参数；
+   - **四级物理分诊引擎（`optilab.twin.triage.analyze_alignment_triage`）**：自动识别孔径截光（$>2\%$）或超闪耀预算的 `human_must_adjust`（给出最灵敏上游旋钮建议）与 `slm_absorbable`（支持一键加载光栅+数字透镜补偿）。
+3. **CAD 到可微波前图统一编译与完整 SLM 器件抽象**：
+   - `optilab.cad.constraints` 支持分光镜 `beamsplitter` 多支路 DAG 追踪与圆形/矩形光阑 `aperture`；
+   - `optilab.devices.slm` 与 `SLMPhaseModal` 支持 `transmissive`/`reflective` 几何模式、`phase`/`amplitude` 调制模式、`grating`/`lens`/`vortex`/`zernike`/`custom` 可叠加图层栈、Python `slm.set_phase()` / MCP `slm_set_phase` 以及 1:1 8-bit PNG 导出；
+   - `optilab.twin.bench_twin.compile_bench_wavefront` 直接将当前 CAD 装配体编译为 PyTorch 可微计算图（支持 `bl_asm` 与无混叠 `scaled_frft`）。
+4. **虚实桥接、在位探针标定与多 Agent 协同**：
+   - `optilab.devices.bridge.HardwareBridgeManager` 支持 `twin_sim`、`virtual_rig`（隐藏真实装调偏差）与 `external_stream`（HTTP 相机推帧与 SLM 取图）；
+   - 支持 5 帧 SLM-Camera 相位多样性探针在位反演（`/api/v1/session/calibrate-probes`）与基于实测位形的目标波前优化（`/api/v1/session/synthesize-target`：单焦点、$3\times 3$ 点阵、平顶光斑 Top-Hat、涡旋光环）；
+   - 提供服务端托管 60 步撤销栈、`.optilab_projects/*.optilab.json` 持久化、WebSocket 广播（`/api/v1/session/ws`）及标准 MCP JSON-RPC 2.0（`/api/v1/mcp`，含人工介入升级通知 `request_human_intervention`）。
+5. **后续演进边界**：
+   - 偏振分光（`PBS` / Jones 矢量传输）与真实厂商硬件相机/SLM SDK 直连驱动（当前通过 HTTP `external_stream` 桥接）待后续按实验设备型号扩展。
