@@ -12,6 +12,7 @@ import type {
   CameraViewMode,
   ConstraintSolveReportDTO,
   ErrorSpecDTO,
+  EscapedRayDTO,
   GaussianComponentReportDTO,
   HardwareMode,
   HardwareStatusDTO,
@@ -73,6 +74,7 @@ interface SessionSnapshotDTO {
   projects: SavedProjectSummaryDTO[];
   solve_report: ConstraintSolveReportDTO | null;
   segments: OpticalSegmentDTO[];
+  escaped_rays: EscapedRayDTO[];
   gaussian_result: {
     samples: BeamSamplePointDTO[];
     component_reports: GaussianComponentReportDTO[];
@@ -116,6 +118,7 @@ interface WorkbenchState {
   selectedConstraintId: string | null;
 
   segments: OpticalSegmentDTO[];
+  escapedRays: EscapedRayDTO[];
   beamSamples: BeamSamplePointDTO[];
   componentReports: GaussianComponentReportDTO[];
   bomItems: BOMItemDTO[];
@@ -169,6 +172,7 @@ interface WorkbenchState {
   commitNodeDrag: () => void;
 
   updateNodePose: (id: string, pose: Partial<Pose6D>) => void;
+  alignToTarget: (nodeId: string, targetId: string, mode: "aim" | "place_target", branchId?: string) => Promise<void>;
   updateNodeFixed: (id: string, fixed: boolean) => void;
   updateNodeParam: (id: string, key: string, value: number) => void;
   updateNodeErrorSpec: (id: string, errorSpec: Partial<ErrorSpecDTO>) => void;
@@ -289,6 +293,7 @@ export const useOpticalBenchStore = create<WorkbenchState>((set, get) => {
       cameraDownsample: nextDownsample,
       slmPreviews: snap.slm_previews ?? {},
       segments: snap.segments ?? [],
+      escapedRays: snap.escaped_rays ?? [],
       beamSamples: snap.gaussian_result?.samples ?? [],
       componentReports: snap.gaussian_result?.component_reports ?? [],
       simWarnings: snap.gaussian_result?.warnings ?? [],
@@ -305,7 +310,7 @@ export const useOpticalBenchStore = create<WorkbenchState>((set, get) => {
     }
   };
 
-  const sessionRequest = async (path: string, method: string, body?: unknown) => {
+  const sessionRequest = async (path: string, method: string, body?: unknown, throwOnError = false) => {
     const { apiBaseUrl } = get();
     set({ isSolving: true, errorMsg: null });
     try {
@@ -328,6 +333,7 @@ export const useOpticalBenchStore = create<WorkbenchState>((set, get) => {
       applySnapshot(snap);
     } catch (err) {
       set({ errorMsg: err instanceof Error ? err.message : String(err) });
+      if (throwOnError) throw err;
     } finally {
       set({ isSolving: false });
     }
@@ -357,6 +363,7 @@ export const useOpticalBenchStore = create<WorkbenchState>((set, get) => {
     selectedConstraintId: null,
 
     segments: [],
+    escapedRays: [],
     beamSamples: [],
     componentReports: [],
     bomItems: computeLocalBom(initialProject),
@@ -542,6 +549,18 @@ export const useOpticalBenchStore = create<WorkbenchState>((set, get) => {
       void sessionRequest(`/api/v1/session/nodes/${encodeURIComponent(currNode.id)}`, "PATCH", {
         pose: { x: currNode.pose.x, y: currNode.pose.y },
       });
+    },
+
+    alignToTarget: (nodeId, targetId, mode, branchId) => {
+      const { projectId, revision } = get();
+      return sessionRequest("/api/v1/session/align", "POST", {
+        node_id: nodeId,
+        target_node_id: targetId,
+        mode,
+        branch_id: branchId,
+        project_id: projectId,
+        expected_revision: revision,
+      }, true);
     },
 
     updateNodePose: (id, pose) => {

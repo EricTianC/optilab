@@ -1,9 +1,9 @@
 import React, { useMemo } from "react";
 import { Canvas } from "@react-three/fiber";
-import { Grid, Line, OrbitControls } from "@react-three/drei";
+import { Grid, Html, Line, OrbitControls } from "@react-three/drei";
 import * as THREE from "three";
 import { COMPONENT_REGISTRY } from "../domain/registry";
-import { wavelengthToColor, type BeamSamplePointDTO, type InstrumentNodeDTO, type OpticalSegmentDTO } from "../domain/types";
+import { wavelengthToColor, type BeamSamplePointDTO, type EscapedRayDTO, type InstrumentNodeDTO, type OpticalSegmentDTO } from "../domain/types";
 import { useOpticalBenchStore } from "../store/useOpticalBenchStore";
 
 function InstrumentMesh({
@@ -266,11 +266,71 @@ function GaussianBeamEnvelope({
   );
 }
 
+function BranchLabel({ position, escaped, children }: {
+  position: THREE.Vector3 | [number, number, number];
+  escaped?: boolean;
+  children: React.ReactNode;
+}) {
+  return (
+    <Html position={position} center zIndexRange={[2, 1]} style={{ pointerEvents: "none" }}>
+      <div style={{
+        transform: `translateY(${escaped ? -14 : 14}px)`,
+        padding: "2px 4px",
+        background: "rgba(255, 255, 255, 0.92)",
+        borderRadius: 3,
+        color: escaped ? "#92400e" : "#166534",
+        fontSize: 11,
+        fontWeight: 600,
+        whiteSpace: "nowrap",
+      }}>
+        {children}
+      </div>
+    </Html>
+  );
+}
+
+function EscapedRayTail({ ray }: { ray: EscapedRayDTO }) {
+  const geometry = useMemo(() => {
+    const start = new THREE.Vector3(ray.start_mm[0], ray.start_mm[2], -ray.start_mm[1]);
+    const end = new THREE.Vector3(ray.end_mm[0], ray.end_mm[2], -ray.end_mm[1]);
+    const direction = end.clone().sub(start);
+    const length = direction.length();
+    if (length < 1e-6) return null;
+    direction.divideScalar(length);
+    const headLength = Math.min(8, length * 0.2);
+    const tip = start.clone().lerp(end, 0.64);
+    return {
+      start,
+      end,
+      tip,
+      headLength,
+      position: tip.clone().addScaledVector(direction, -headLength / 2),
+      rotation: new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), direction),
+    };
+  }, [ray]);
+  if (!geometry) return null;
+
+  return (
+    <group>
+      <Line points={[geometry.start, geometry.end]} color="#b45309" lineWidth={2} dashed dashSize={8} gapSize={5} />
+      <mesh position={geometry.position} quaternion={geometry.rotation}>
+        <coneGeometry args={[geometry.headLength / 3, geometry.headLength, 12]} />
+        <meshBasicMaterial color="#b45309" />
+      </mesh>
+      <BranchLabel position={geometry.tip} escaped>{ray.branch_id} · 逸出</BranchLabel>
+    </group>
+  );
+}
+
 export const OpticalBenchCanvas: React.FC = () => {
-  const { project, segments, beamSamples, selectedNodeId, selectNode } = useOpticalBenchStore();
+  const { project, segments, escapedRays, beamSamples, selectedNodeId, selectNode } = useOpticalBenchStore();
   const laserNode = project.nodes.find((n) => n.kind === "laser");
   const beamColor = wavelengthToColor(laserNode?.params.wavelength_nm ?? 632.8);
   const gridPitchMm = project.bench.gridPitchMm;
+  const detectedSegments = useMemo(() => {
+    const cameraIds = new Set(project.nodes.filter((node) => node.kind === "camera").map((node) => node.id));
+    return segments.filter((segment) => cameraIds.has(segment.to_node_id));
+  }, [project.nodes, segments]);
 
   return (
     <div style={{ width: "100%", height: "100%", background: "#eef2f6", position: "relative" }}>
@@ -307,8 +367,41 @@ export const OpticalBenchCanvas: React.FC = () => {
           />
         ))}
         <GaussianBeamEnvelope segments={segments} samples={beamSamples} beamColor={beamColor} />
+        {escapedRays.map((ray) => (
+          <EscapedRayTail key={`escaped:${ray.from_node_id}:${ray.branch_id}`} ray={ray} />
+        ))}
+        {detectedSegments.map((segment, index) => (
+          <BranchLabel key={`detected:${index}`} position={[
+            (segment.start_mm[0] + segment.end_mm[0]) / 2,
+            (segment.start_mm[2] + segment.end_mm[2]) / 2,
+            -(segment.start_mm[1] + segment.end_mm[1]) / 2,
+          ]}>
+            {segment.branch_id ?? "main"} · 到达 {segment.to_node_id}
+          </BranchLabel>
+        ))}
         <OrbitControls target={[0, 80, 0]} makeDefault />
       </Canvas>
+
+      <div
+        role="status"
+        title="琥珀色虚线表示该出射分支未命中下游元件"
+        style={{
+          position: "absolute",
+          top: 10,
+          right: 10,
+          zIndex: 3,
+          padding: "3px 8px",
+          background: "rgba(255, 255, 255, 0.92)",
+          border: "1px solid #cbd5e1",
+          borderRadius: 4,
+          fontSize: 11,
+          color: "#475569",
+        }}
+      >
+        <span style={{ color: "#166534" }}>到达相机 {detectedSegments.length}</span>
+        {" · "}
+        <span style={{ color: "#92400e" }}>出射逸出 {escapedRays.length}</span>
+      </div>
 
       <div
         style={{

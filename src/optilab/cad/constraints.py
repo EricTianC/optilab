@@ -487,6 +487,19 @@ class OpticalSegment:
             "parent_segment_index": self.parent_segment_index,
         }
 
+
+@dataclass
+class EscapedRay:
+    """A live DAG emission with no matching downstream component."""
+
+    from_node_id: str
+    branch_id: str
+    branch_power: float
+    parent_segment_index: int | None
+    start_mm: np.ndarray
+    direction: np.ndarray
+
+
 @dataclass
 class ConstraintSolveReport:
     """Diagnostics and convergence report from SE(3) geometric constraint solver."""
@@ -626,8 +639,10 @@ class OpticalBenchAssembly:
         self,
         source_id: str | None = None,
         max_ray_miss_mm: float = 15.0,
+        *,
+        escaped_rays: list[EscapedRay] | None = None,
     ) -> list[OpticalSegment]:
-        """Trace chief optical axis (supporting multi-branch beamsplitters) from laser across bench."""
+        """Trace the chief-ray DAG; optionally collect live emissions that miss."""
         from collections import deque
 
         if source_id is None:
@@ -686,6 +701,10 @@ class OpticalBenchAssembly:
                     best_candidate = (nid, entry_port, p_port, d_port)
 
             if best_candidate is None:
+                if escaped_rays is not None:
+                    escaped_rays.append(
+                        EscapedRay(curr_node.id, branch_id, branch_power, parent_idx, p_curr.copy(), d_curr.copy())
+                    )
                 continue
 
             next_id, next_port, p_next, d_next = best_candidate
