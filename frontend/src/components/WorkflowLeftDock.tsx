@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import { describeConstraint } from "../domain/commands";
-import { COMPONENT_PALETTE_ORDER, COMPONENT_REGISTRY } from "../domain/registry";
+import { COMPONENT_PALETTE_ORDER, COMPONENT_REGISTRY, isLensKind } from "../domain/registry";
 import type { HardwareMode } from "../domain/types";
 import { useOpticalBenchStore } from "../store/useOpticalBenchStore";
 
@@ -38,7 +38,7 @@ export const WorkflowLeftDock: React.FC = () => {
   );
   const calibratableNodes = project.nodes.filter((n) => n.kind !== "laser" && n.kind !== "camera");
   const defaultInferId =
-    calibratableNodes.find((n) => n.kind === "lens")?.id ??
+    calibratableNodes.find((n) => isLensKind(n.kind))?.id ??
     calibratableNodes.find((n) => n.kind === "slm")?.id ??
     calibratableNodes[0]?.id ??
     "";
