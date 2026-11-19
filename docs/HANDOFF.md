@@ -62,6 +62,13 @@ npx vite --host 127.0.0.1 --port 5173
 2. 关闭实机自动曝光和自动增益，同步曝光、增益、位深和像元合并；对照原始 ADU，不使用预览图或导出的 8-bit PNG。增益使用线性倍率，不直接填写设备的 dB 或厂商档位。
 3. 用遮光帧检查黑电平和噪声；在线性、未饱和范围采集覆盖整个光斑的原生分辨率 WOI，与仿真比较峰值、积分和质心。至少改变一次曝光或已知衰减验证线性；输出出现饱和或光斑裁切时，不用反算功率判定模型精度。当前模型不包含特定相机的黑电平、增益曲线或逐像素校准。
 
+### 2.3 准直、集光及偏振仿真
+
+- `COLL`（准直镜，默认焦距 18 mm）和 `COLLECT`（集光镜，默认 50 mm）是等效薄透镜；按实际有效焦距、通光半径及安装距离建模。准直不意味着后续光束半径恒定；以 `w(z)` 检查。集光镜不计算光纤耦合效率。激光束腰半径可低至 `0.0001 mm`；微米光斑仍需核对衍射网格采样警告。
+- 激光器的 Jones 振幅角 $\theta$ 和相位差 $\delta$（度）定义 $(\cos\theta,\ \sin\theta\,e^{i\delta})$。`POL` 的透光轴和 `HWP`/`QWP` 的快轴从各器件局部横轴开始计算；漏光比为强度比，波片可调相位延迟。镜面支持独立 s/p 强度反射率和电场反射相位；默认值是理想反射约定，不是镀膜数据。
+- SLM 打开「偏振选择性调制」后，现有相位图层只调制所选线偏振轴上的分量，正交分量不调制。未开启时，两分量使用相同的标量调制。该开关不修改相位图层，也不向实机写入额外控制量。
+- 选择「相机成像 → 衍射(Tier-3)」查看偏振结果。接口返回目标面光场的积分 `stokes`（使用单位源功率，计算在 ND、曝光、ADC 和噪声之前），其中 $S_3=2\operatorname{Im}\int E_1^* E_2$。探测面第一轴为局部 +Y，第二轴与第一轴、探测面前向组成右手系。无偏振配置的旧工程仍按原标量方式计算强度，只有能唯一确定偏振时才返回 Stokes；普通高斯、公差及实机采集不返回 Stokes。
+
 ---
 
 ## 3. 后端接口清单（`src/optilab/api/server.py`）
@@ -149,6 +156,7 @@ curl -fsS http://127.0.0.1:8000/api/v1/mcp \
 | `tests/test_camera_sim.py` | 饱和/Binning/噪声、多视场模式、16MP WOI 二进制流、激光 `power_mw` 缩放、曝光/OD/QE 辐射度与 `measured_power_mw` 反演 |
 | `tests/test_slm_device.py` | 反射式 SLM 折叠、图层栈物理响应与 PNG 导出 |
 | `tests/test_twin_slm_camera.py` | 自动微分雅可比、涡旋衍射奇点（`nd_od=5.0`）、SLM 像差补偿与误差反演、Scaled-FrFT、Michelson 相干干涉 |
+| `tests/test_polarization.py` | Malus 定律、波片圆偏振、SLM 轴选择及梯度、双臂正交偏振不干涉、薄透镜等效和相机接口 |
 | `tests/test_agent_session.py` | 会话 CRUD 校验、Undo/Redo、灵敏度、WebSocket 广播、MCP 工具链与工程生命周期 |
 | `tests/test_api.py` | 健康检查、无状态求解、衍射相机端点、BOM 与非法零焦距 400 拦截 |
 | `tests/test_lightroom_workflow.py` | 三阶段冻结与往返、分诊人工 vs SLM 补偿、`virtual_rig` 探针反演 + 点阵合成、`external_stream` 推帧 + MCP 人工升级 |
@@ -162,6 +170,6 @@ curl -fsS http://127.0.0.1:8000/api/v1/mcp \
 
 ## 5. 已知边界与后续扩展方向
 
-1. **偏振与双折射器件**：当前 `beamsplitter` 支持按 `split_ratio` 进行标量相干分光与多支路叠加；偏振分束（PBS）及 Jones 矢量光场传输尚未建模。
-2. **`scaled_frft` 适用范围**：编译器根据采样条件为无分光路径选择 `scaled_frft`；分光路径、显式 `perturbation_overrides` 走 `bl_asm`。静态 `error_specs` 不等同于运行时 overrides。
+1. **偏振模型边界**：Jones 模型适用于相干近轴光。普通分光镜的 `split_ratio` 不区分 s/p，但各支路的电场分别传输，在探测面按共同偏振轴相干叠加。尚无 PBS、部分相干/退偏振和实测镀膜色散模型。
+2. **`scaled_frft` 适用范围**：编译器根据采样条件为无分光路径选择 `scaled_frft`；分光路径、显式 `perturbation_overrides` 走 `bl_asm`。若 SLM 对不同偏振分量施加不同图样，不能共用一套缩放光束参数，使用 `bl_asm` 并核对采样警告。静态 `error_specs` 不等同于运行时 overrides。
 3. **实体硬件适配**：不包含厂商 SDK。接入时由外部程序负责触发、曝光/增益、SLM 上屏、超时处理和帧关联，服务端只提供 HTTP 桥接。

@@ -7,7 +7,7 @@ import math
 from typing import Any
 import numpy as np
 
-from optilab.cad.constraints import OpticalBenchAssembly, OpticalSegment
+from optilab.cad.constraints import LENS_FOCAL_DEFAULTS_MM, LENS_KINDS, OpticalBenchAssembly, OpticalSegment
 
 
 def complex_q_from_waist(
@@ -221,7 +221,7 @@ def propagate_gaussian_workbench(
     sample_points_per_segment: int = 25,
     source_id: str | None = None,
 ) -> GaussianSimulationResult:
-    """Trace optical axis from CAD assembly and propagate astigmatic Gaussian q-parameters."""
+    """Trace the CAD axis with scalar Gaussian q-parameters; ignore polarization transformations."""
     segments = assembly.trace_optical_axis(source_id=source_id)
     if not segments:
         raise ValueError("No optical propagation segments found in assembly.")
@@ -343,8 +343,8 @@ def propagate_gaussian_workbench(
             )
 
         qx_after, qy_after = qx_end, qy_end
-        if node.kind == "lens":
-            f = float(node.params.get("focal_length_mm", 100.0))
+        if node.kind in LENS_KINDS:
+            f = float(node.params.get("focal_length_mm", LENS_FOCAL_DEFAULTS_MM[node.kind]))
             if abs(f) < 1e-6:
                 raise ValueError(f"Lens '{node.id}' focal_length_mm cannot be zero.")
             cos_theta = max(0.1, abs(math.cos(seg.incidence_angle_rad)))

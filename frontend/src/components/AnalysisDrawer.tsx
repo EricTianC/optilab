@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import type { CameraRawFrame } from "../domain/types";
+import type { CameraPreviewDTO, CameraRawFrame } from "../domain/types";
 import { useOpticalBenchStore } from "../store/useOpticalBenchStore";
 
 function aduToRgb(v: number, maxAdu: number, colormap: "gray" | "inferno"): [number, number, number] {
@@ -15,6 +15,25 @@ function aduToRgb(v: number, maxAdu: number, colormap: "gray" | "inferno"): [num
     Math.min(255, Math.round(255 * Math.pow(t, 1.4))),
     Math.min(255, Math.round(255 * (0.25 * Math.sin(t * Math.PI) + Math.pow(t, 2.8)))),
   ];
+}
+
+const stokesPercent = new Intl.NumberFormat(undefined, { style: "percent", minimumFractionDigits: 1, maximumFractionDigits: 1 });
+
+function DetectorStokesReadout({ stokes }: { stokes: NonNullable<CameraPreviewDTO["stokes"]> }) {
+  const { s0, s1, s2, s3, degree_of_polarization } = stokes;
+  const relative = (stokesComponent: number) => s0 > 0 ? stokesPercent.format(stokesComponent / s0) : "—";
+  return (
+    <div style={{ marginTop: 6, paddingTop: 5, borderTop: "1px solid #e2e8f0", fontSize: 11, color: "#334155" }}>
+      <div>
+        <strong>Jones 积分 Stokes</strong> · S₀ = {s0.toPrecision(4)} · S₁/S₀ = {relative(s1)} ·{" "}
+        S₂/S₀ = {relative(s2)} · S₃/S₀ = {relative(s3)} · 偏振度 {s0 > 0 ? stokesPercent.format(degree_of_polarization) : "—"}
+      </div>
+      <div style={{ fontSize: 10.5, color: "#64748b" }}>
+        S₀ 以源功率归一化（相机衰减与读出前）。探测器横向基：e₁ 为局部 +Y，e₂ 与 e₁ 和探测面前向组成右手系；
+        S₁ 为两轴强度之差，S₃ = +2 Im ∫ E₁*E₂。
+      </div>
+    </div>
+  );
 }
 
 function SensorAduCanvas({
@@ -1058,6 +1077,7 @@ export const AnalysisDrawer: React.FC = () => {
                       : `每格 ${cameraPreview.sensor.cell_pitch_um} μm`}
                     ) · 光斑 {cameraPreview.truth.spot_diameter_px} px
                   </div>
+                  {cameraPreview.stokes && <DetectorStokesReadout stokes={cameraPreview.stokes} />}
                 </div>
               </div>
             )
@@ -1510,6 +1530,7 @@ export const AnalysisDrawer: React.FC = () => {
                     {cameraPreview.warnings && cameraPreview.warnings.length > 0 && (
                       <div style={{ color: "#b45309", fontSize: 10.5, marginTop: 2 }}>{cameraPreview.warnings[0]}</div>
                     )}
+                    {cameraPreview.stokes && <DetectorStokesReadout stokes={cameraPreview.stokes} />}
                   </div>
                 </div>
               </div>

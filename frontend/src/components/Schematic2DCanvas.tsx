@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { COMPONENT_REGISTRY, getNodePorts, getWorldPort2D } from "../domain/registry";
+import { COMPONENT_REGISTRY, getNodePorts, getWorldPort2D, isLensKind, isPolarizationKind } from "../domain/registry";
 import { wavelengthToColor, type ConstraintSpecDTO, type InstrumentNodeDTO } from "../domain/types";
 import { useOpticalBenchStore } from "../store/useOpticalBenchStore";
 
@@ -498,6 +498,16 @@ export const Schematic2DCanvas: React.FC = () => {
     const apR = node.params.aperture_radius_mm ?? 12.7;
     const fpL = meta.footprintMm.length * s;
     const fpW = meta.footprintMm.width * s;
+    const isLens = isLensKind(node.kind);
+    const isPolarization = isPolarizationKind(node.kind);
+    const focalLength = node.params.focal_length_mm ?? meta.defaultParams.focal_length_mm;
+    const partSuffix =
+      `${isPolarization ? ` · ${meta.shortTag}` : ""}${isLens ? ` f=${focalLength}` : ""}`;
+    const es = node.error_spec;
+    const deviation = isDesignStage ? 0 : Math.hypot(es?.dx_mm ?? 0, es?.dy_mm ?? 0, es?.dz_mm ?? 0);
+    const label = `${node.id}${partSuffix}${node.fixed ? " [固]" : ""}${deviation > 1e-3 ? ` Δ${deviation.toFixed(2)}mm` : ""}`;
+    const labelWidth = Math.max(72, 10 + label.length * 6.5);
+    const plateHeight = Math.max(apR, 4) * s;
 
     return (
       <g
@@ -573,13 +583,14 @@ export const Schematic2DCanvas: React.FC = () => {
             </g>
           )}
 
-          {node.kind === "lens" && (
+          {isLens && (
             <g>
               {/* Biconvex lens schematic shape + double arrow */}
               <path
                 d={`M 0 ${-apR * s} Q ${6 * s} 0 0 ${apR * s} Q ${-6 * s} 0 0 ${-apR * s} Z`}
-                fill="rgba(14, 165, 233, 0.16)"
-                stroke="#0284c7"
+                fill={meta.accentColor}
+                fillOpacity={0.16}
+                stroke={meta.accentColor}
                 strokeWidth={1.6}
               />
               <line x1={0} y1={-apR * s} x2={0} y2={apR * s} stroke={stroke} strokeWidth={1.5} />
@@ -596,6 +607,47 @@ export const Schematic2DCanvas: React.FC = () => {
                 stroke={stroke}
                 strokeWidth={1.5}
               />
+              {node.kind === "collimator" && (
+                <path
+                  d={`M ${3 * s} ${-apR * s / 3} h ${7 * s} M ${3 * s} ${apR * s / 3} h ${7 * s}`}
+                  fill="none"
+                  stroke={meta.accentColor}
+                  strokeWidth={1.5}
+                />
+              )}
+              {node.kind === "collector" && (
+                <path
+                  d={`M ${3 * s} ${-apR * s / 3} L ${10 * s} 0 L ${3 * s} ${apR * s / 3}`}
+                  fill="none"
+                  stroke={meta.accentColor}
+                  strokeWidth={1.5}
+                />
+              )}
+            </g>
+          )}
+
+          {isPolarization && (
+            <g>
+              <rect
+                x={-4 * s}
+                y={-plateHeight}
+                width={8 * s}
+                height={2 * plateHeight}
+                rx={1}
+                fill={meta.accentColor}
+                fillOpacity={0.18}
+                stroke={meta.accentColor}
+                strokeWidth={1.8}
+              />
+              {node.kind === "polarizer" ? (
+                [-0.55, 0, 0.55].map((offset) => (
+                  <line key={offset} x1={-3 * s} y1={(offset + 0.16) * plateHeight} x2={3 * s} y2={(offset - 0.16) * plateHeight} stroke={meta.accentColor} strokeWidth={1.5} />
+                ))
+              ) : (
+                <text x={0} y={0} textAnchor="middle" dominantBaseline="central" fontSize={Math.max(8, 6 * s)} fontWeight={700} fill={meta.accentColor}>
+                  {node.kind === "half_wave_plate" ? "½" : "¼"}
+                </text>
+              )}
             </g>
           )}
 
@@ -712,9 +764,9 @@ export const Schematic2DCanvas: React.FC = () => {
         })()}
         <g transform={`translate(0, ${-Math.max(apR, 12) * s - 12})`}>
           <rect
-            x={-36}
+            x={-labelWidth / 2}
             y={-12}
-            width={72}
+            width={labelWidth}
             height={17}
             rx={3}
             fill="rgba(255,255,255,0.92)"
@@ -728,14 +780,7 @@ export const Schematic2DCanvas: React.FC = () => {
             fontWeight={600}
             fill={isSelected ? "#1d4ed8" : "#0f172a"}
           >
-            {node.id}
-            {node.kind === "lens" ? ` f=${node.params.focal_length_mm ?? 100}` : ""}
-            {node.fixed ? " [固]" : ""}
-            {!isDesignStage && (() => {
-              const es = node.error_spec;
-              const mag = Math.hypot(es?.dx_mm ?? 0, es?.dy_mm ?? 0, es?.dz_mm ?? 0);
-              return mag > 1e-3 ? ` Δ${mag.toFixed(2)}mm` : "";
-            })()}
+            {label}
           </text>
         </g>
       </g>

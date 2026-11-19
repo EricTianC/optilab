@@ -1,4 +1,16 @@
-export type InstrumentKind = "laser" | "lens" | "camera" | "mirror" | "slm" | "aperture" | "beamsplitter";
+export type InstrumentKind =
+  | "laser"
+  | "lens"
+  | "collimator"
+  | "collector"
+  | "camera"
+  | "mirror"
+  | "slm"
+  | "aperture"
+  | "beamsplitter"
+  | "polarizer"
+  | "half_wave_plate"
+  | "quarter_wave_plate";
 
 export type InteractionTool = "select" | "connect_coaxial" | "dimension" | "reflect" | "place";
 export type ViewMode = "2d" | "3d" | "split";
@@ -146,6 +158,13 @@ export interface CameraPreviewDTO {
   frame_id?: string;
   raw_url?: string;
   png_url?: string;
+  stokes?: {
+    s0: number;
+    s1: number;
+    s2: number;
+    s3: number;
+    degree_of_polarization: number;
+  };
   woi?: {
     x0_mm: number;
     y0_mm: number;

@@ -2,7 +2,7 @@ import React, { useMemo } from "react";
 import { Canvas } from "@react-three/fiber";
 import { Grid, Html, Line, OrbitControls } from "@react-three/drei";
 import * as THREE from "three";
-import { COMPONENT_REGISTRY } from "../domain/registry";
+import { COMPONENT_REGISTRY, isLensKind, isPolarizationKind } from "../domain/registry";
 import { wavelengthToColor, type BeamSamplePointDTO, type EscapedRayDTO, type InstrumentNodeDTO, type OpticalSegmentDTO } from "../domain/types";
 import { useOpticalBenchStore } from "../store/useOpticalBenchStore";
 
@@ -28,6 +28,12 @@ function InstrumentMesh({
   }, [node.pose.rx, node.pose.ry, node.pose.rz]);
 
   const apR = node.params.aperture_radius_mm ?? 12.7;
+  const isLens = isLensKind(node.kind);
+  const isPolarization = isPolarizationKind(node.kind);
+  const focalLength = node.params.focal_length_mm ?? meta.defaultParams.focal_length_mm;
+  const axisRad = THREE.MathUtils.degToRad(node.params.axis_angle_deg ?? meta.defaultParams.axis_angle_deg ?? 0);
+  const partSuffix =
+    `${isPolarization ? ` · ${meta.shortTag}` : ""}${isLens ? ` f=${focalLength}` : ""}`;
 
   return (
     <group
@@ -49,16 +55,22 @@ function InstrumentMesh({
       </mesh>
 
       {/* Optical body */}
-      {node.kind === "lens" ? (
+      {isLens ? (
         <group>
           <mesh rotation={[0, 0, Math.PI / 2]}>
             <cylinderGeometry args={[apR, apR, 3.5, 36]} />
-            <meshPhysicalMaterial color="#38bdf8" transparent opacity={0.55} roughness={0.1} metalness={0.05} />
+            <meshPhysicalMaterial color={node.kind === "lens" ? "#38bdf8" : color} transparent opacity={0.55} roughness={0.1} metalness={0.05} />
           </mesh>
           <mesh rotation={[0, Math.PI / 2, 0]}>
             <torusGeometry args={[apR + 1.5, 1.5, 12, 36]} />
             <meshStandardMaterial color={selected ? "#2563eb" : "#334155"} metalness={0.6} roughness={0.35} />
           </mesh>
+          {node.kind !== "lens" && (
+            <mesh rotation={[0, 0, Math.PI / 2]}>
+              <cylinderGeometry args={[apR + 2, apR + 2, node.kind === "collimator" ? 8 : 6, 36, 1, true]} />
+              <meshStandardMaterial color={selected ? "#2563eb" : color} side={THREE.DoubleSide} metalness={0.5} roughness={0.35} />
+            </mesh>
+          )}
         </group>
       ) : node.kind === "mirror" ? (
         <group>
@@ -104,6 +116,36 @@ function InstrumentMesh({
             <meshStandardMaterial color={selected ? "#2563eb" : "#0284c7"} metalness={0.5} roughness={0.35} />
           </mesh>
         </group>
+      ) : isPolarization ? (
+        <group>
+          <mesh rotation={[0, 0, Math.PI / 2]}>
+            <cylinderGeometry args={[apR, apR, 2, 36]} />
+            <meshPhysicalMaterial color={color} transparent opacity={node.kind === "polarizer" ? 0.7 : 0.45} roughness={0.15} />
+          </mesh>
+          <mesh rotation={[0, Math.PI / 2, 0]}>
+            <torusGeometry args={[apR + 1.2, 1.2, 12, 36]} />
+            <meshStandardMaterial color={selected ? "#2563eb" : color} metalness={0.6} roughness={0.35} />
+          </mesh>
+          {/* CAD +Y maps to scene -Z. Positive axis rotation about +X points toward CAD +Z. */}
+          <group rotation={[axisRad, 0, 0]}>
+            <mesh position={[-1.2, 0, 0]}>
+              <boxGeometry args={[0.25, Math.min(0.45, apR * 0.32), apR * 1.65]} />
+              <meshBasicMaterial color="#f8fafc" />
+            </mesh>
+            {node.kind === "polarizer" && [-0.45, 0.45].map((offset) => (
+              <mesh key={offset} position={[-1.2, offset * apR, 0]}>
+                <boxGeometry args={[0.25, Math.min(0.35, apR * 0.24), apR * 1.35]} />
+                <meshBasicMaterial color="#f8fafc" />
+              </mesh>
+            ))}
+            {node.kind === "quarter_wave_plate" && (
+              <mesh position={[-1.2, 0, 0]}>
+                <boxGeometry args={[0.16, apR * 1.2, Math.min(0.28, apR * 0.2)]} />
+                <meshBasicMaterial color="#c7d2fe" />
+              </mesh>
+            )}
+          </group>
+        </group>
       ) : node.kind === "aperture" ? (
         <group>
           <mesh rotation={[0, Math.PI / 2, 0]}>
@@ -125,7 +167,7 @@ function InstrumentMesh({
       )}
 
       <LabelSprite
-        text={`${node.id}${node.kind === "lens" ? ` f=${node.params.focal_length_mm ?? 100}` : ""}`}
+        text={`${node.id}${partSuffix}`}
         borderColor={selected ? "#2563eb" : "#94a3b8"}
         bg={selected ? "#eff6ff" : "#ffffff"}
         textColor={selected ? "#1d4ed8" : "#0f172a"}
@@ -165,7 +207,7 @@ function LabelSprite({
       ctx.font = "bold 25px sans-serif";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.fillText(text, 128, 34);
+      ctx.fillText(text, 128, 34, 230);
     }
     const tex = new THREE.CanvasTexture(canvas);
     tex.needsUpdate = true;

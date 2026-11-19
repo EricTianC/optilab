@@ -9,6 +9,16 @@ from scipy.optimize import least_squares
 
 from optilab.core.se3 import Pose6D
 
+LensKind = Literal["lens", "collimator", "collector"]
+PolarizationKind = Literal["polarizer", "half_wave_plate", "quarter_wave_plate"]
+InstrumentKind = Literal[
+    "laser", LensKind, "mirror", "slm", "camera", "aperture", "beamsplitter", PolarizationKind
+]
+
+LENS_FOCAL_DEFAULTS_MM: dict[LensKind, float] = {"lens": 100.0, "collimator": 18.0, "collector": 50.0}
+LENS_KINDS = frozenset(LENS_FOCAL_DEFAULTS_MM)
+POLARIZATION_KINDS = frozenset({"polarizer", "half_wave_plate", "quarter_wave_plate"})
+
 
 @dataclass
 class OpticalPort:
@@ -39,7 +49,7 @@ class InstrumentNode:
     """Rigid optical component on the optical bench with ports and physical parameters."""
 
     id: str
-    kind: Literal["laser", "lens", "mirror", "slm", "camera", "aperture", "beamsplitter"]
+    kind: InstrumentKind
     pose: Pose6D = field(default_factory=Pose6D)
     fixed: bool = False
     ports: dict[str, OpticalPort] = field(default_factory=dict)
@@ -70,6 +80,9 @@ def make_laser_source(
     waist_radius_mm: float = 0.5,
     m2: float = 1.0,
     power_mw: float = 10.0,
+    *,
+    polarization_angle_deg: float = 0.0,
+    polarization_phase_deg: float = 0.0,
 ) -> InstrumentNode:
     return InstrumentNode(
         id=node_id,
@@ -84,31 +97,79 @@ def make_laser_source(
             "waist_radius_mm": float(waist_radius_mm),
             "m2": float(m2),
             "power_mw": float(power_mw),
+            "polarization_angle_deg": float(polarization_angle_deg),
+            "polarization_phase_deg": float(polarization_phase_deg),
         },
     )
 
 
-def make_thin_lens(
+def _make_inline_optic(
     node_id: str,
-    focal_length_mm: float = 100.0,
-    aperture_radius_mm: float = 12.7,
-    pose: Pose6D | None = None,
-    fixed: bool = False,
+    kind: LensKind | PolarizationKind,
+    params: dict[str, float],
+    pose: Pose6D | None,
+    fixed: bool,
 ) -> InstrumentNode:
     return InstrumentNode(
         id=node_id,
-        kind="lens",
+        kind=kind,
         pose=pose or Pose6D(),
         fixed=fixed,
         ports={
             "in": OpticalPort("in", np.array([0.0, 0.0, 0.0]), np.array([-1.0, 0.0, 0.0])),
             "out": OpticalPort("out", np.array([0.0, 0.0, 0.0]), np.array([1.0, 0.0, 0.0])),
         },
-        params={
-            "focal_length_mm": float(focal_length_mm),
+        params=params,
+    )
+
+
+def make_thin_lens(
+    node_id: str,
+    focal_length_mm: float | None = None,
+    aperture_radius_mm: float = 12.7,
+    pose: Pose6D | None = None,
+    fixed: bool = False,
+    *,
+    kind: LensKind = "lens",
+) -> InstrumentNode:
+    """Make an equivalent thin lens, optionally labeled as a collimator or collector."""
+    default_focal_mm = LENS_FOCAL_DEFAULTS_MM[kind]
+    return _make_inline_optic(
+        node_id,
+        kind,
+        {
+            "focal_length_mm": default_focal_mm if focal_length_mm is None else float(focal_length_mm),
             "aperture_radius_mm": float(aperture_radius_mm),
         },
+        pose,
+        fixed,
     )
+
+
+def make_polarization_optic(
+    node_id: str,
+    kind: PolarizationKind,
+    aperture_radius_mm: float = 12.7,
+    axis_angle_deg: float = 0.0,
+    pose: Pose6D | None = None,
+    fixed: bool = False,
+    *,
+    extinction_ratio: float = 0.0,
+    retardance_deg: float | None = None,
+) -> InstrumentNode:
+    """Make an inline polarizer or retarder. Extinction is a leakage intensity fraction."""
+    params = {
+        "aperture_radius_mm": float(aperture_radius_mm),
+        "axis_angle_deg": float(axis_angle_deg),
+    }
+    if kind == "polarizer":
+        params["extinction_ratio"] = float(extinction_ratio)
+    elif kind in POLARIZATION_KINDS:
+        default_retardance_deg = 180.0 if kind == "half_wave_plate" else 90.0
+        params["retardance_deg"] = default_retardance_deg if retardance_deg is None else float(retardance_deg)
+    else:
+        raise ValueError(f"Unsupported polarization optic kind '{kind}'.")
+    return _make_inline_optic(node_id, kind, params, pose, fixed)
 
 
 def make_mirror(
@@ -117,6 +178,11 @@ def make_mirror(
     roc_mm: float = float("inf"),
     pose: Pose6D | None = None,
     fixed: bool = False,
+    *,
+    reflectance_s: float = 1.0,
+    reflectance_p: float = 1.0,
+    phase_s_deg: float = 0.0,
+    phase_p_deg: float = 180.0,
 ) -> InstrumentNode:
     return InstrumentNode(
         id=node_id,
@@ -131,6 +197,10 @@ def make_mirror(
         params={
             "aperture_radius_mm": float(aperture_radius_mm),
             "roc_mm": float(roc_mm),
+            "reflectance_s": float(reflectance_s),
+            "reflectance_p": float(reflectance_p),
+            "phase_s_deg": float(phase_s_deg),
+            "phase_p_deg": float(phase_p_deg),
         },
     )
 
@@ -144,7 +214,11 @@ def make_slm(
     geometry_mode: Literal["transmissive", "reflective"] = "transmissive",
     modulation_mode: Literal["phase", "amplitude"] = "phase",
     phase_layers: list[dict[str, Any]] | None = None,
+    *,
+    polarization_selective: float = 0.0,
+    modulation_axis_deg: float = 0.0,
 ) -> InstrumentNode:
+    """Make an SLM with its modulation axis measured from the local transverse axis."""
     if geometry_mode == "reflective":
         ports = {
             "normal": OpticalPort("normal", np.array([0.0, 0.0, 0.0]), np.array([-1.0, 0.0, 0.0])),
@@ -163,6 +237,8 @@ def make_slm(
         params={
             "aperture_radius_mm": float(aperture_radius_mm),
             "pixel_pitch_um": float(pixel_pitch_um),
+            "polarization_selective": float(polarization_selective),
+            "modulation_axis_deg": float(modulation_axis_deg),
         },
         meta={
             "geometry_mode": geometry_mode,
@@ -688,17 +764,27 @@ class OpticalBenchAssembly:
                 p_port = node.world_port_position(entry_port)
                 d_port = node.world_port_direction(entry_port)
                 delta = p_port - p_curr
-                t = float(np.dot(delta, d_curr))
-                if t <= 1e-6:
-                    continue
-                perp = float(np.linalg.norm(delta - t * d_curr))
-                ap_limit = min(
-                    max_ray_miss_mm,
-                    float(node.params.get("aperture_radius_mm", max_ray_miss_mm)) + 1.0,
-                )
-                if perp <= ap_limit and t < best_t:
-                    best_t = t
-                    best_candidate = (nid, entry_port, p_port, d_port)
+                ap_r = float(node.params.get("aperture_radius_mm", max_ray_miss_mm))
+                if node.kind in POLARIZATION_KINDS:
+                    # A tilted, zero-thickness plate clips at the actual ray-plane hit.
+                    incidence = float(np.dot(d_curr, d_port))
+                    if abs(incidence) < 1e-12:
+                        continue
+                    t = float(np.dot(delta, d_port)) / incidence
+                    if t <= 1e-6 or t >= best_t:
+                        continue
+                    hit = p_curr + t * d_curr
+                    if float(np.linalg.norm(hit - p_port)) <= min(max_ray_miss_mm, ap_r):
+                        best_t = t
+                        best_candidate = (nid, entry_port, hit, d_port)
+                else:
+                    t = float(np.dot(delta, d_curr))
+                    if t <= 1e-6 or t >= best_t:
+                        continue
+                    perp = float(np.linalg.norm(delta - t * d_curr))
+                    if perp <= min(max_ray_miss_mm, ap_r + 1.0):
+                        best_t = t
+                        best_candidate = (nid, entry_port, p_port, d_port)
 
             if best_candidate is None:
                 if escaped_rays is not None:
@@ -758,6 +844,8 @@ class OpticalBenchAssembly:
                 d_refl = d_refl / max(float(np.linalg.norm(d_refl)), 1e-15)
                 p_m = next_node.world_port_position("normal")
                 queue.append((next_node, "normal", p_m, d_refl, branch_id, branch_power, seg_idx, next_visits))
+            elif next_node.kind in POLARIZATION_KINDS:
+                queue.append((next_node, "out", p_next, d_curr, branch_id, branch_power, seg_idx, next_visits))
             elif "out" in next_node.ports:
                 p_out = next_node.world_port_position("out")
                 d_out = next_node.world_port_direction("out")

@@ -9,7 +9,13 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from optilab.cad.constraints import OpticalBenchAssembly
+from optilab.cad.constraints import (
+    LENS_FOCAL_DEFAULTS_MM,
+    LENS_KINDS,
+    POLARIZATION_KINDS,
+    OpticalBenchAssembly,
+    OpticalSegment,
+)
 from optilab.sim.diffraction import (
     ApertureOp,
     CustomWavefrontOp,
@@ -23,6 +29,19 @@ from optilab.sim.diffraction import (
     synthesize_phase_layers_torch,
 )
 from optilab.sim.gaussian import abcd_propagate_q, complex_q_from_waist, propagate_gaussian_workbench
+from optilab.sim.polarization import (
+    MIRROR_DEFAULTS,
+    SLM_DEFAULTS,
+    SOURCE_DEFAULTS,
+    axis_projector,
+    element_jones,
+    local_axis_angle_deg,
+    mirror_jones,
+    source_jones,
+    stokes_from_field,
+    stokes_from_moments,
+    transverse_basis,
+)
 from optilab.sim.tolerance import _trace_perturbed_trial, normalize_error_spec
 
 
@@ -145,6 +164,27 @@ class SLMHardwareModel:
         return math.sqrt(ff) * active_mask
 
 
+def _field_intensity(u: torch.Tensor) -> torch.Tensor:
+    intensity = u.real.square() + u.imag.square()
+    return intensity if u.ndim == 2 else intensity.sum(dim=0)
+
+
+def _apply_jones(matrix: torch.Tensor | None, u: torch.Tensor) -> torch.Tensor:
+    return u if matrix is None else (matrix @ u.flatten(start_dim=1)).reshape(u.shape)
+
+
+def _apply_scalar_op(op: WavefrontOperator, u: torch.Tensor, grid: WavefieldGrid) -> torch.Tensor:
+    if u.ndim == 2:
+        return op.forward(u, grid)
+    return torch.stack((op.forward(u[0], grid), op.forward(u[1], grid)))
+
+
+_SELECTIVE_SLM_SAMPLING_WARNING = (
+    "Tier-3: selective patterned SLM needs different sampling for the two Jones components; "
+    "using BL-ASM instead of scaled FrFT."
+)
+
+
 @dataclass
 class CameraSensorModel:
     """2D CMOS/CCD camera sensor model with optional shot noise, readout noise, and bit-depth clipping."""
@@ -157,8 +197,8 @@ class CameraSensorModel:
     bit_depth: int = 12
 
     def forward(self, u_field: torch.Tensor, deterministic: bool = True) -> torch.Tensor:
-        """Measure optical intensity |U|^2 with optional sensor resampling and noise."""
-        intensity = (u_field.real ** 2) + (u_field.imag ** 2)
+        """Measure scalar or Jones optical intensity with optional resampling and noise."""
+        intensity = _field_intensity(u_field)
         if intensity.shape != (self.nx, self.ny):
             intensity = F.interpolate(
                 intensity.unsqueeze(0).unsqueeze(0),
@@ -245,6 +285,36 @@ class _CompiledStage:
     cos_incidence: float = 1.0
     zernike_coeffs: list[float] = field(default_factory=list)
     zernike_radius_mm: float = 1.0
+    polarization_basis: np.ndarray | None = None
+    jones_from_parent: torch.Tensor | None = None
+    jones_to_detector: torch.Tensor | None = None
+    jones_element: torch.Tensor | None = None
+    slm_projector: torch.Tensor | None = None
+    pol_aperture_center_mm: tuple[float, float] = (0.0, 0.0)
+    pol_aperture_slope: tuple[float, float] = (0.0, 0.0)
+
+    def apply_polarization_optic(
+        self,
+        u: torch.Tensor,
+        x: torch.Tensor,
+        y: torch.Tensor,
+        dx_mm: float | torch.Tensor,
+        dy_mm: float | torch.Tensor,
+    ) -> torch.Tensor:
+        if self.aperture_radius_mm is not None:
+            x = x - (self.pol_aperture_center_mm[0] + dx_mm)
+            y = y - (self.pol_aperture_center_mm[1] + dy_mm)
+            a, b = self.pol_aperture_slope
+            radius_sq = x.square() + y.square()
+            if a or b:
+                radius_sq = radius_sq + (a * x + b * y).square()
+            u = u * (radius_sq <= self.aperture_radius_mm ** 2)
+        return _apply_jones(self.jones_element, u)
+
+    def modulate_slm(self, u: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        if self.slm_projector is None:
+            return u * mask
+        return u + (mask - 1.0) * _apply_jones(self.slm_projector, u)
 
 
 @dataclass
@@ -271,6 +341,10 @@ class CompiledBenchWavefront:
     last_output_cy_mm: float = 0.0
     last_output_nx: int = 128
     last_output_ny: int = 128
+    jones_source: torch.Tensor | None = None
+    scalar_stokes_factors: dict[str, dict[str, float]] = field(default_factory=dict)
+    last_output_target_id: str | None = None
+    bl_asm_source_warning: str | None = None
 
     def _forward_bl_asm(
         self,
@@ -295,6 +369,7 @@ class CompiledBenchWavefront:
             else:
                 u_in = fields_after[st.parent_seg_idx]
                 opl_in = opl_rad_after[st.parent_seg_idx]
+                u_in = _apply_jones(st.jones_from_parent, u_in)
 
             split_amp = math.sqrt(max(0.0, st.branch_power / max(st.parent_branch_power, 1e-12)))
             if split_amp != 1.0:
@@ -317,7 +392,8 @@ class CompiledBenchWavefront:
                 seg_phase_f = (k * float(dist)) % (2.0 * math.pi)
                 opl_curr = (opl_in + seg_phase_f) if isinstance(opl_in, torch.Tensor) else ((float(opl_in) + seg_phase_f) % (2.0 * math.pi))
 
-            if st.node_id == target_node_id:
+            polarization_optic = st.kind in POLARIZATION_KINDS
+            if st.node_id == target_node_id and not polarization_optic:
                 u_det = u
                 if st.kind == "camera" and st.aperture_radius_mm is not None:
                     u_det = ApertureOp(radius_mm=st.aperture_radius_mm).forward(u_det, self.grid)
@@ -329,10 +405,10 @@ class CompiledBenchWavefront:
                         decenter_mm=(ov_to.get("dx_mm", st.dx_err_mm), ov_to.get("dy_mm", st.dy_err_mm)),
                     ).forward(u_det, self.grid)
                 phase_t = opl_curr if isinstance(opl_curr, torch.Tensor) else torch.tensor(opl_curr, device=self.grid.device, dtype=self.grid.dtype)
-                arrivals.append(u_det * torch.exp(1j * phase_t))
+                arrivals.append(_apply_jones(st.jones_to_detector, u_det) * torch.exp(1j * phase_t))
 
             if st.node_id in c_ops:
-                u_out = c_ops[st.node_id].forward(u, self.grid)
+                u_out = _apply_scalar_op(c_ops[st.node_id], u, self.grid)
             elif st.kind == "slm" and st.slm_hw is not None:
                 if st.node_id in slm_ov:
                     phi = slm_ov[st.node_id]
@@ -343,9 +419,14 @@ class CompiledBenchWavefront:
                         geometry_mode=st.slm_geometry_mode,
                         incidence_angle_rad=st.incidence_angle_rad,
                     )
-                u_out = u * st.slm_hw.forward(phi, self.grid)
+                u_out = st.modulate_slm(u, st.slm_hw.forward(phi, self.grid))
                 if st.aperture_radius_mm is not None:
                     u_out = ApertureOp(radius_mm=st.aperture_radius_mm).forward(u_out, self.grid)
+            elif polarization_optic:
+                u_out = st.apply_polarization_optic(
+                    u, self.grid.X, self.grid.Y,
+                    ov_to.get("dx_mm", st.dx_err_mm), ov_to.get("dy_mm", st.dy_err_mm),
+                )
             elif st.op is not None:
                 if isinstance(st.op, ThinLensOp) and ov_to:
                     dx = ov_to.get("dx_mm", st.op.decenter_mm[0])
@@ -375,12 +456,16 @@ class CompiledBenchWavefront:
                 z_t = torch.tensor(st.zernike_coeffs, device=self.grid.device, dtype=self.grid.dtype)
                 u_out = apply_zernike_aberration(u_out, self.grid, z_t, radius_mm=st.zernike_radius_mm)
 
+            if st.node_id == target_node_id and polarization_optic:
+                phase_t = opl_curr if isinstance(opl_curr, torch.Tensor) else torch.tensor(opl_curr, device=self.grid.device, dtype=self.grid.dtype)
+                arrivals.append(_apply_jones(st.jones_to_detector, u_out) * torch.exp(1j * phase_t))
+
             fields_after[st.seg_idx] = u_out
             opl_rad_after[st.seg_idx] = opl_curr
 
         if not arrivals:
-            last_idx = self.stages[-1].seg_idx
-            out_f = fields_after[last_idx]
+            last = self.stages[-1]
+            out_f = _apply_jones(last.jones_to_detector, fields_after[last.seg_idx])
         elif len(arrivals) == 1:
             out_f = arrivals[0]
         else:
@@ -409,6 +494,8 @@ class CompiledBenchWavefront:
         u_norm = torch.exp(-(Xn ** 2 + Yn ** 2)).to(self.grid.complex_dtype)
         norm_pow = torch.sqrt(torch.sum(torch.abs(u_norm) ** 2) + 1e-30)
         u_norm = u_norm / norm_pow
+        if self.jones_source is not None:
+            u_norm = self.jones_source[:, None, None] * u_norm
 
         lam_mm = self.grid.wavelength_mm
         q0 = complex_q_from_waist(self.waist_mm, 0.0, lam_mm)
@@ -418,6 +505,7 @@ class CompiledBenchWavefront:
             self.assembly,
             self.error_specs,
             sample_points_per_segment=2,
+            source_id=self.stages[0].from_node_id,
             target_node_id=target_node_id,
         )
         chain_seg_set = {(s.from_node_id, s.to_node_id, s.branch_id) for s in trace.chain_segments}
@@ -443,6 +531,7 @@ class CompiledBenchWavefront:
         wx_out, wy_out = self.waist_mm, self.waist_mm
 
         for idx, st in enumerate(chain_stages):
+            u_norm = _apply_jones(st.jones_from_parent, u_norm)
             dist = max(1e-3, st.distance_mm + st.dz_err_mm - prev_dz)
             prev_dz = st.dz_err_mm
             split_amp = math.sqrt(max(0.0, st.branch_power / max(st.parent_branch_power, 1e-12)))
@@ -451,7 +540,13 @@ class CompiledBenchWavefront:
 
             dpsi_x = _dpsi(qx, dist)
             dpsi_y = _dpsi(qy, dist)
-            u_norm = pilot_frft_2d(u_norm, hn, dpsi_x, dpsi_y)
+            if self.jones_source is None:
+                u_norm = pilot_frft_2d(u_norm, hn, dpsi_x, dpsi_y)
+            else:
+                u_norm = torch.stack((
+                    pilot_frft_2d(u_norm[0], hn, dpsi_x, dpsi_y),
+                    pilot_frft_2d(u_norm[1], hn, dpsi_x, dpsi_y),
+                ))
             qx = abcd_propagate_q(qx, 1.0, dist, 0.0, 1.0)
             qy = abcd_propagate_q(qy, 1.0, dist, 0.0, 1.0)
             wx_curr = _w_q(qx)
@@ -461,7 +556,8 @@ class CompiledBenchWavefront:
             X_phys = cx_curr + wx_curr * Xn
             Y_phys = cy_curr + wy_curr * Yn
 
-            if st.node_id == target_node_id:
+            polarization_optic = st.kind in POLARIZATION_KINDS
+            if st.node_id == target_node_id and not polarization_optic:
                 if st.aperture_radius_mm is not None:
                     if st.aperture_shape == "rectangular" and st.aperture_width_mm and st.aperture_height_mm:
                         ap_m = ((torch.abs(X_phys) <= 0.5 * st.aperture_width_mm) & (torch.abs(Y_phys) <= 0.5 * st.aperture_height_mm)).to(self.grid.dtype)
@@ -470,13 +566,16 @@ class CompiledBenchWavefront:
                     u_norm = u_norm * ap_m
                 cx_out, cy_out = cx_curr, cy_curr
                 wx_out, wy_out = wx_curr, wy_curr
+                u_norm = _apply_jones(st.jones_to_detector, u_norm)
                 break
 
             if st.node_id in c_ops:
-                u_norm = c_ops[st.node_id].forward(u_norm, self.grid)
-                continue
-
-            if st.kind == "lens" and st.focal_length_mm is not None:
+                u_norm = _apply_scalar_op(c_ops[st.node_id], u_norm, self.grid)
+                if st.node_id != target_node_id:
+                    continue
+            elif polarization_optic:
+                u_norm = st.apply_polarization_optic(u_norm, X_phys, Y_phys, st.dx_err_mm, st.dy_err_mm)
+            elif st.kind in LENS_KINDS and st.focal_length_mm is not None:
                 if st.aperture_radius_mm is not None:
                     dx_ap = X_phys - st.dx_err_mm
                     dy_ap = Y_phys - st.dy_err_mm
@@ -506,7 +605,7 @@ class CompiledBenchWavefront:
                         Y_phys=Y_phys,
                         exclude_lens=True,
                     )
-                u_norm = u_norm * st.slm_hw.forward(phi, self.grid)
+                u_norm = st.modulate_slm(u_norm, st.slm_hw.forward(phi, self.grid))
                 if st.aperture_radius_mm is not None:
                     u_norm = u_norm * ((X_phys ** 2 + Y_phys ** 2) <= st.aperture_radius_mm ** 2).to(self.grid.dtype)
                 diopter = 0.0
@@ -539,6 +638,14 @@ class CompiledBenchWavefront:
                     Y_phys=Y_phys - st.dy_err_mm,
                 )
 
+            if st.node_id == target_node_id:
+                cx_out, cy_out = cx_curr, cy_curr
+                wx_out, wy_out = wx_curr, wy_curr
+                u_norm = _apply_jones(st.jones_to_detector, u_norm)
+                break
+        else:
+            u_norm = _apply_jones(chain_stages[-1].jones_to_detector, u_norm)
+
         self.last_output_dx_mm = wx_out * dx_n
         self.last_output_dy_mm = wy_out * dx_n
         self.last_output_cx_mm = cx_out
@@ -554,20 +661,58 @@ class CompiledBenchWavefront:
         perturbation_overrides: dict[str, dict[str, torch.Tensor | float]] | None = None,
         target_node_id: str | None = None,
     ) -> torch.Tensor:
-        """Propagate complex wavefield through compiled optical bench DAG up to `target_node_id`."""
+        """Return a complex (nx, ny) scalar field or (2, nx, ny) detector-basis Jones field."""
         tid = target_node_id or self.target_node_id
+        self.last_output_target_id = tid
         if self.propagation_mode == "scaled_frft" and not perturbation_overrides:
-            return self._forward_scaled_frft(
-                target_node_id=tid,
-                slm_phase_overrides=slm_phase_overrides,
-                custom_ops=custom_ops,
-            )
+            # An override may be spatially patterned, even with no enabled phase layers.
+            if slm_phase_overrides and any(
+                st.slm_projector is not None and st.node_id in slm_phase_overrides
+                for st in self.stages
+            ):
+                if _SELECTIVE_SLM_SAMPLING_WARNING not in self.sampling_warnings:
+                    self.sampling_warnings.append(_SELECTIVE_SLM_SAMPLING_WARNING)
+            else:
+                return self._forward_scaled_frft(
+                    target_node_id=tid,
+                    slm_phase_overrides=slm_phase_overrides,
+                    custom_ops=custom_ops,
+                )
+        if self.bl_asm_source_warning and self.bl_asm_source_warning not in self.sampling_warnings:
+            self.sampling_warnings.append(self.bl_asm_source_warning)
         return self._forward_bl_asm(
             target_node_id=tid,
             slm_phase_overrides=slm_phase_overrides,
             custom_ops=custom_ops,
             perturbation_overrides=perturbation_overrides,
         )
+
+    def detector_intensity(self, field: torch.Tensor) -> torch.Tensor:
+        """Return pre-sensor power per pixel on the propagated (nx, ny) grid."""
+        return _field_intensity(field)
+
+    @torch.no_grad()
+    def detector_stokes(self, field: torch.Tensor) -> dict[str, float] | None:
+        """Integrate Stokes for the last detector field, with unit input power."""
+        if field.ndim == 2:
+            factors = self.scalar_stokes_factors.get(self.last_output_target_id or self.target_node_id)
+            if factors is None:
+                return None
+            values = field.reshape(-1)
+            power = float(torch.vdot(values, values).real.item())
+            return {
+                "s0": power,
+                "s1": power * factors["s1"],
+                "s2": power * factors["s2"],
+                "s3": power * factors["s3"],
+                "degree_of_polarization": factors["degree_of_polarization"] if power > 0.0 else 0.0,
+            }
+        first, second = field.flatten(start_dim=1)
+        p1 = torch.vdot(first, first).real
+        p2 = torch.vdot(second, second).real
+        coherence = torch.vdot(first, second)
+        moments = torch.stack((p1, p2, coherence.real, coherence.imag)).tolist()
+        return stokes_from_moments(moments[0], moments[1], complex(moments[2], moments[3]))
 
     def forward(
         self,
@@ -596,15 +741,20 @@ class CompiledBenchWavefront:
         step_x_mm: float | None = None,
         step_y_mm: float | None = None,
         preserve_subpixel_peak: bool = True,
+        *,
+        field: torch.Tensor | None = None,
+        intensity: torch.Tensor | None = None,
     ) -> np.ndarray:
-        """Sample Tier-3 physical intensity onto arbitrary detector (coords_y, coords_x) grid in mm."""
+        """Sample detector intensity in mm, optionally reusing the last propagated field/power."""
         with torch.no_grad():
-            u_cam = self.forward_field(
-                slm_phase_overrides=slm_phase_overrides,
-                custom_ops=custom_ops,
-                target_node_id=target_node_id,
-            )
-            intensity = (u_cam.real ** 2) + (u_cam.imag ** 2)
+            if intensity is None:
+                if field is None:
+                    field = self.forward_field(
+                        slm_phase_overrides=slm_phase_overrides,
+                        custom_ops=custom_ops,
+                        target_node_id=target_node_id,
+                    )
+                intensity = self.detector_intensity(field)
             dx_out = max(self.last_output_dx_mm, 1e-9)
             dy_out = max(self.last_output_dy_mm, 1e-9)
             irradiance = intensity / (dx_out * dy_out)
@@ -654,6 +804,99 @@ class CompiledBenchWavefront:
             return clean.forward(deterministic_camera=True)
 
 
+def _compile_polarization(
+    assembly: OpticalBenchAssembly,
+    segments: list[OpticalSegment],
+    stages: list[_CompiledStage],
+    grid: WavefieldGrid,
+    launch: np.ndarray,
+    vector: bool,
+) -> dict[str, dict[str, float]]:
+    # Each stage stores its result in the incoming edge's coordinates. A fold
+    # belongs to the *child* edge: splitter siblings can leave in different directions.
+    identity = np.eye(2)
+
+    def tensor(matrix: np.ndarray) -> torch.Tensor | None:
+        if np.allclose(matrix, identity, rtol=0.0, atol=1e-14):
+            return None
+        return torch.as_tensor(matrix, dtype=grid.complex_dtype, device=grid.device)
+
+    bases: list[np.ndarray] = []
+    scalar_vectors: list[np.ndarray] = []
+    scalar_factors: dict[str, dict[str, float]] = {}
+    seen_targets: set[str] = set()
+    for seg, st in zip(segments, stages):
+        from_node = assembly.nodes[seg.from_node_id]
+        to_node = assembly.nodes[seg.to_node_id]
+        parent_idx = seg.parent_segment_index
+        edge_jones = None
+        if parent_idx is None:
+            basis = transverse_basis(seg.direction, from_node.pose.to_matrix()[:3, 1])
+        else:
+            parent_seg = segments[parent_idx]
+            parent_basis = bases[parent_idx]
+            mirror = from_node.kind == "mirror" or (
+                from_node.kind == "slm" and from_node.meta.get("geometry_mode") == "reflective"
+            )
+            reflected = mirror or (
+                from_node.kind == "beamsplitter"
+                and (seg.branch_id == "R" or seg.branch_id.endswith(".R"))
+            )
+            e1 = parent_basis[:, 0]
+            if reflected:
+                normal = from_node.world_port_direction(seg.from_port)
+                e1 = e1 - 2.0 * float(np.dot(normal, e1)) * normal
+            basis = transverse_basis(seg.direction, e1)
+            if reflected:
+                # A neutral splitter transports s and p into their outgoing
+                # directions without coating phase or further attenuation.
+                params = from_node.params if mirror else {"phase_p_deg": 0.0}
+                edge_jones = mirror_jones(parent_seg.direction, seg.direction, parent_basis, basis, params)
+        bases.append(basis)
+
+        normal = to_node.world_port_direction(seg.to_port)
+        rotation = to_node.pose.to_matrix()[:3, :3]
+        detector_basis = transverse_basis(-normal, rotation[:, 1])
+        # Compare transverse electric fields on the same physical detector plane,
+        # not component labels inherited from independently transported rays.
+        to_detector = detector_basis.T @ basis
+        if not vector:
+            incoming = launch if parent_idx is None else scalar_vectors[parent_idx]
+            if edge_jones is not None:
+                incoming = edge_jones @ incoming
+            scalar_vectors.append(incoming)
+            # A scalar result only defines Stokes if no unknown Jones interference
+            # or polarization-dependent detector projection was discarded.
+            if st.node_id in seen_targets:
+                scalar_factors.pop(st.node_id, None)
+            else:
+                factors = stokes_from_field(to_detector @ incoming)
+                if math.isclose(factors["s0"], 1.0, rel_tol=0.0, abs_tol=1e-10):
+                    scalar_factors[st.node_id] = factors
+                seen_targets.add(st.node_id)
+            continue
+
+        st.polarization_basis = basis
+        st.jones_from_parent = None if edge_jones is None else tensor(edge_jones)
+        st.jones_to_detector = tensor(to_detector)
+        if st.kind in POLARIZATION_KINDS:
+            params = dict(to_node.params)
+            params["axis_angle_deg"] = local_axis_angle_deg(float(params.get("axis_angle_deg", 0.0)), rotation, basis)
+            st.jones_element = tensor(element_jones(st.kind, params))
+            center = basis.T @ (to_node.world_port_position(seg.to_port) - seg.end_mm)
+            st.pol_aperture_center_mm = (float(center[0]), float(center[1]))
+            cosine = float(np.dot(seg.direction, normal))
+            if abs(cosine) < 1e-12:
+                raise ValueError(f"Polarization optic '{st.node_id}' is grazing to the incident beam.")
+            slope = (basis.T @ normal) / cosine
+            st.pol_aperture_slope = (float(slope[0]), float(slope[1]))
+        elif st.kind == "slm" and bool(float(to_node.params.get("polarization_selective", 0.0))):
+            angle = local_axis_angle_deg(float(to_node.params.get("modulation_axis_deg", 0.0)), rotation, basis)
+            st.slm_projector = tensor(axis_projector(angle))
+
+    return scalar_factors
+
+
 def compile_bench_wavefront(
     assembly: OpticalBenchAssembly,
     error_specs: dict[str, dict[str, Any]] | None = None,
@@ -677,15 +920,41 @@ def compile_bench_wavefront(
 
     src_node = assembly.nodes[segments[0].from_node_id]
     wavelength_nm = float(src_node.params.get("wavelength_nm", 632.8))
-    waist_mm = max(float(src_node.params.get("waist_radius_mm", 0.6)), 1e-3)
+    waist_mm = float(src_node.params.get("waist_radius_mm", 0.6))
+    if not math.isfinite(waist_mm) or waist_mm <= 0.0:
+        raise ValueError("Laser waist_radius_mm must be finite and positive.")
+
+    def nondefault(params: dict[str, float], defaults: dict[str, float]) -> bool:
+        return any(float(params.get(key, value)) != value for key, value in defaults.items())
+
+    vector = nondefault(src_node.params, SOURCE_DEFAULTS)
+    patterned_selective_slm = False
 
     gauss = propagate_gaussian_workbench(assembly, sample_points_per_segment=4, source_id=source_id)
     max_w = max([waist_mm] + [max(s.wx_mm, s.wy_mm) for s in gauss.samples])
     f_vals = []
     for seg in segments:
         n = assembly.nodes[seg.to_node_id]
-        if n.kind == "lens":
-            f_vals.append(abs(float(n.params.get("focal_length_mm", 100.0))))
+        if n.kind in POLARIZATION_KINDS:
+            vector = True
+        elif n.kind == "mirror":
+            vector |= nondefault(n.params, MIRROR_DEFAULTS)
+        elif n.kind == "slm":
+            vector |= nondefault(n.params, SLM_DEFAULTS)
+            if n.meta.get("geometry_mode") == "reflective":
+                vector |= nondefault(n.params, MIRROR_DEFAULTS)
+            if bool(float(n.params.get("polarization_selective", 0.0))) and include_slm_layers:
+                for layer in n.meta.get("phase_layers", []):
+                    if not layer.get("enabled", True):
+                        continue
+                    patterned_selective_slm = True
+                    if layer.get("kind") == "lens":
+                        f_slm = abs(float(layer.get("params", {}).get("focal_length_mm", 500.0)))
+                        if f_slm >= 1e-3:
+                            f_vals.append(f_slm)
+
+        if n.kind in LENS_KINDS:
+            f_vals.append(abs(float(n.params.get("focal_length_mm", LENS_FOCAL_DEFAULTS_MM[n.kind]))))
         elif n.kind == "mirror":
             roc = float(n.params.get("roc_mm", float("inf")))
             if math.isfinite(roc) and abs(roc) > 1e-9:
@@ -709,17 +978,31 @@ def compile_bench_wavefront(
     has_bs = any(assembly.nodes[s.to_node_id].kind == "beamsplitter" for s in segments)
     prop_mode: Literal["bl_asm", "scaled_frft"] = "bl_asm"
     warnings: list[str] = []
+    source_warning = (
+        f"Tier-3 BL-ASM underresolves the {waist_mm * 1000.0:.3g} µm source waist "
+        f"on the {grid.dx_um:.3g} µm grid; use a finer dx_um."
+        if waist_mm < grid.dx_mm else None
+    )
+    phase_warning = None
     if f_vals:
         f_min = max(min(f_vals), 1e-3)
         max_phase_step = (2.0 * math.pi * max_w / (grid.wavelength_mm * f_min)) * grid.dx_mm
         if max_phase_step > math.pi:
-            if dx_um is None and not has_bs:
-                prop_mode = "scaled_frft"
+            phase_warning = (
+                f"Tier-3 单网格奈奎斯特提示: 最大光斑 w={max_w:.2f} mm / 最短焦距 f={f_min:.1f} mm "
+                f"在 dx={chosen_dx_um:.1f} μm 下透镜边缘相位步长 {max_phase_step:.1f} rad > π。"
+            )
+    if phase_warning or source_warning:
+        if dx_um is None and not has_bs:
+            if patterned_selective_slm:
+                warnings.append(_SELECTIVE_SLM_SAMPLING_WARNING)
             else:
-                warnings.append(
-                    f"Tier-3 单网格奈奎斯特提示: 最大光斑 w={max_w:.2f} mm / 最短焦距 f={f_min:.1f} mm "
-                    f"在 dx={chosen_dx_um:.1f} μm 下透镜边缘相位步长 {max_phase_step:.1f} rad > π。"
-                )
+                prop_mode = "scaled_frft"
+        if prop_mode == "bl_asm":
+            if phase_warning:
+                warnings.append(phase_warning)
+            if source_warning:
+                warnings.append(source_warning)
 
     resolved_target_id = target_node_id
     if resolved_target_id is None:
@@ -774,8 +1057,9 @@ def compile_bench_wavefront(
         f_eff_val: float | None = None
         cos_t_val = 1.0
 
-        if to_node.kind == "lens":
-            f_eff_val = float(to_node.params.get("focal_length_mm", 100.0)) * (1.0 + f_rel)
+        if to_node.kind in LENS_KINDS:
+            f_nom = float(to_node.params.get("focal_length_mm", LENS_FOCAL_DEFAULTS_MM[to_node.kind]))
+            f_eff_val = f_nom * (1.0 + f_rel)
             cos_t_val = max(0.1, abs(math.cos(seg.incidence_angle_rad)))
             op = ThinLensOp(
                 focal_length_mm=f_eff_val,
@@ -884,7 +1168,20 @@ def compile_bench_wavefront(
     cam_bits = int(round(float(target_node.params.get("bit_depth", 12.0))))
     cam = CameraSensorModel(nx=nx, ny=nx, pixel_pitch_um=cam_pitch, bit_depth=cam_bits)
 
-    u_source = grid.make_gaussian_beam(waist_radius_mm=waist_mm)
+    launch = source_jones(src_node.params)
+    scalar_stokes = _compile_polarization(assembly, segments, stages, grid, launch, vector)
+    if source_warning:
+        # Factoring out the peak before exponentiating prevents all samples
+        # underflowing in the even-grid, underresolved BL-ASM fallback.
+        r2 = grid.X.square() + grid.Y.square()
+        amp = torch.exp(-(r2 - r2.min()) / waist_mm ** 2)
+        u_source = (amp / torch.linalg.vector_norm(amp)).to(grid.complex_dtype)
+    else:
+        u_source = grid.make_gaussian_beam(waist_radius_mm=waist_mm)
+    jones_source = None
+    if vector:
+        jones_source = torch.as_tensor(launch, dtype=grid.complex_dtype, device=grid.device)
+        u_source = jones_source[:, None, None] * u_source
     return CompiledBenchWavefront(
         assembly=assembly,
         grid=grid,
@@ -899,6 +1196,9 @@ def compile_bench_wavefront(
         propagation_mode=prop_mode,
         waist_mm=waist_mm,
         error_specs=specs,
+        jones_source=jones_source,
+        scalar_stokes_factors=scalar_stokes,
+        bl_asm_source_warning=source_warning,
     )
 
 
