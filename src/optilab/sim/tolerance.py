@@ -7,7 +7,7 @@ import math
 from typing import Any
 import numpy as np
 
-from optilab.cad.constraints import OpticalBenchAssembly
+from optilab.cad.constraints import LENS_FOCAL_DEFAULTS_MM, LENS_KINDS, OpticalBenchAssembly
 from optilab.sim.gaussian import (
     abcd_propagate_q,
     complex_q_from_waist,
@@ -108,7 +108,7 @@ def _trace_perturbed_trial(
     source_id: str | None = None,
     target_node_id: str | None = None,
 ) -> PerturbedTraceResult:
-    """Propagate 3D misaligned chief-ray offset + astigmatic Gaussian q across CAD segments."""
+    """Propagate misaligned chief-ray offsets and scalar Gaussian q along a CAD branch."""
     all_segments = assembly.trace_optical_axis(source_id=source_id)
     segments = _extract_branch_chain(all_segments, target_node_id=target_node_id)
     if not segments:
@@ -188,8 +188,8 @@ def _trace_perturbed_trial(
         df_rel = float(tp.get("focal_rel", 0.0))
         last_ap_r = float(to_node.params.get("aperture_radius_mm", 12.7))
 
-        if to_node.kind == "lens":
-            f_nom = float(to_node.params.get("focal_length_mm", 100.0))
+        if to_node.kind in LENS_KINDS:
+            f_nom = float(to_node.params.get("focal_length_mm", LENS_FOCAL_DEFAULTS_MM[to_node.kind]))
             f_act = f_nom * (1.0 + df_rel)
             if abs(f_act) < 1e-6:
                 f_act = 1e-6 if f_act >= 0 else -1e-6
@@ -329,17 +329,18 @@ def analyze_workbench_tolerance(
         dr_pos, dw_pos = _delta_for("dx_mm", pos_s)
         dr_dz, dw_dz = _delta_for("dz_mm", pos_s)
         dr_tilt, dw_tilt = _delta_for("tilt_x_mrad", tilt_s)
-        dr_foc, dw_foc = _delta_for("focal_rel", foc_s) if node.kind == "lens" else (0.0, 0.0)
+        is_lens = node.kind in LENS_KINDS
+        dr_foc, dw_foc = _delta_for("focal_rel", foc_s) if is_lens else (0.0, 0.0)
 
         total_rss = math.sqrt(dr_pos**2 + dr_dz**2 + dr_tilt**2 + dr_foc**2 + dw_pos**2 + dw_dz**2 + dw_tilt**2 + dw_foc**2)
-        if total_rss > 0.0 or node.kind in ("laser", "lens", "mirror"):
+        if total_rss > 0.0 or is_lens or node.kind in ("laser", "mirror"):
             tornado.append(
                 {
                     "node_id": nid,
                     "kind": node.kind,
                     "pos_std_mm": pos_s,
                     "tilt_std_mrad": tilt_s,
-                    "focal_rel_std": foc_s if node.kind == "lens" else 0.0,
+                    "focal_rel_std": foc_s if is_lens else 0.0,
                     "centroid_shift_rss_mm": round(math.sqrt(dr_pos**2 + dr_tilt**2), 5),
                     "spot_size_change_rss_mm": round(math.sqrt(dw_dz**2 + dw_foc**2), 5),
                     "total_sensitivity_mm": round(total_rss, 5),

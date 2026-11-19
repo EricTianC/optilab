@@ -59,8 +59,9 @@ class WavefieldGrid:
         """Create normalized 2D fundamental TEM00 Gaussian complex amplitude field."""
         cx, cy = center_mm
         r2 = (self.X - cx) ** 2 + (self.Y - cy) ** 2
-        amp = torch.exp(-r2 / (waist_radius_mm ** 2))
-        norm = torch.sqrt(torch.sum(amp ** 2) + 1e-30)
+        # Shift the exponent before normalization so narrow, off-grid waists do not underflow to zero.
+        amp = torch.exp(-(r2 - r2.min()) / (waist_radius_mm ** 2))
+        norm = torch.linalg.vector_norm(amp)
         return (math.sqrt(power) * amp / norm).to(self.complex_dtype)
 
 

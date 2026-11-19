@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { describeConstraint } from "../domain/commands";
-import { COMPONENT_REGISTRY, getNodePorts } from "../domain/registry";
+import { COMPONENT_REGISTRY, getNodePorts, isLensKind } from "../domain/registry";
 import type { SLMGeometryMode, SLMModulationMode } from "../domain/types";
 import { useOpticalBenchStore } from "../store/useOpticalBenchStore";
 import { DesignAlignmentPanel } from "./DesignAlignmentPanel";
@@ -368,44 +368,47 @@ export const PropertyManager: React.FC = () => {
               光学物理参数
             </div>
             <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-              {COMPONENT_REGISTRY[selectedNode.kind].paramFields.map((f) => (
-                <label key={f.key} style={{ display: "flex", flexDirection: "column", gap: 2 }}>
-                  <span style={{ fontSize: 11, color: "#64748b" }}>
-                    {f.label} {f.unit ? `(${f.unit})` : ""}
-                  </span>
-                  <NumericDraftInput
-                    key={`${selectedNode.id}-${f.key}`}
-                    ariaLabel={`${selectedNode.id}-${f.key}`}
-                    step={f.step}
-                    min={f.min}
-                    max={f.max}
-                    disallowZero={
-                      f.key === "focal_length_mm" ||
-                      f.key === "wavelength_nm" ||
-                      f.key === "waist_radius_mm" ||
-                      f.key === "aperture_radius_mm" ||
-                      f.key === "m2" ||
-                      f.key === "power_mw" ||
-                      f.key === "exposure_ms" ||
-                      f.key === "quantum_efficiency" ||
-                      f.key === "exposure_gain" ||
-                      f.key === "bit_depth" ||
-                      f.key === "full_well_ke" ||
-                      f.key === "binning"
-                    }
-                    value={
-                      selectedNode.params[f.key] ??
-                      (selectedNode.kind === "camera" &&
-                      (f.key === "sensor_width_mm" || f.key === "sensor_height_mm")
-                        ? 2 * (selectedNode.params.aperture_radius_mm ?? 5.0)
-                        : undefined) ??
-                      COMPONENT_REGISTRY[selectedNode.kind].defaultParams[f.key] ??
-                      0
-                    }
-                    onCommit={(num) => updateNodeParam(selectedNode.id, f.key, num)}
-                  />
-                </label>
-              ))}
+              {COMPONENT_REGISTRY[selectedNode.kind].paramFields.map((f) => {
+                const fieldId = `${selectedNode.id}-${f.key}`;
+                const value =
+                  selectedNode.params[f.key] ??
+                  (selectedNode.kind === "camera" &&
+                  (f.key === "sensor_width_mm" || f.key === "sensor_height_mm")
+                    ? 2 * (selectedNode.params.aperture_radius_mm ?? 5.0)
+                    : undefined) ??
+                  COMPONENT_REGISTRY[selectedNode.kind].defaultParams[f.key] ??
+                  0;
+                if (f.control === "checkbox") {
+                  return (
+                    <label key={fieldId} style={{ display: "flex", alignItems: "center", gap: 4, fontSize: 11, color: "#64748b" }}>
+                      <input
+                        type="checkbox"
+                        aria-label={fieldId}
+                        checked={value === 1}
+                        onChange={(e) => updateNodeParam(selectedNode.id, f.key, e.target.checked ? 1 : 0)}
+                      />
+                      {f.label}
+                    </label>
+                  );
+                }
+                return (
+                  <label key={fieldId} style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                    <span style={{ fontSize: 11, color: "#64748b" }}>
+                      {f.label} {f.unit ? `(${f.unit})` : ""}
+                    </span>
+                    <NumericDraftInput
+                      ariaLabel={fieldId}
+                      step={f.step}
+                      min={f.min}
+                      max={f.max}
+                      disallowZero={f.key === "focal_length_mm"}
+                      value={value}
+                      onCommit={(num) => updateNodeParam(selectedNode.id, f.key, num)}
+                    />
+                    {f.help && <small style={{ fontSize: 10, color: "#64748b", lineHeight: 1.4 }}>{f.help}</small>}
+                  </label>
+                );
+              })}
             </div>
             {selectedNode.kind === "camera" && (() => {
               const apR = selectedNode.params.aperture_radius_mm ?? 5.0;
@@ -523,7 +526,7 @@ export const PropertyManager: React.FC = () => {
                     onCommit={(v) => updateNodeErrorSpec(selectedNode.id, { tilt_y_mrad: v })}
                   />
                 </label>
-                {selectedNode.kind === "lens" && (
+                {isLensKind(selectedNode.kind) && (
                   <label style={{ display: "flex", flexDirection: "column", gap: 2 }}>
                     <span style={{ fontSize: 10, color: "#64748b" }}>焦距偏差 Δf/f (%)</span>
                     <NumericDraftInput
@@ -537,7 +540,7 @@ export const PropertyManager: React.FC = () => {
                     />
                   </label>
                 )}
-                {selectedNode.kind === "lens" && (
+                {isLensKind(selectedNode.kind) && (
                   <label style={{ display: "flex", flexDirection: "column", gap: 2 }}>
                     <span style={{ fontSize: 10, color: "#64748b" }}>焦距公差 (%)</span>
                     <NumericDraftInput

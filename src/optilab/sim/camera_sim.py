@@ -99,6 +99,7 @@ def _eval_sensor_grid(
 
 def _eval_diffraction_grid(
     compiled: Any,
+    intensity: Any,
     coords_x: np.ndarray,
     coords_y: np.ndarray,
     step_x_mm: float,
@@ -112,7 +113,6 @@ def _eval_diffraction_grid(
     read_noise_e: float,
     max_adu: int,
     seed: int,
-    target_node_id: str | None = None,
     total_source_electrons: float = 2.0e8,
     dark_e: float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -132,7 +132,7 @@ def _eval_diffraction_grid(
             sub = compiled.sample_intensity_on_coords(
                 coords_x,
                 coords_y[y0:y1],
-                target_node_id=target_node_id,
+                intensity=intensity,
                 step_x_mm=step_x_mm,
                 step_y_mm=step_y_mm,
                 preserve_subpixel_peak=True,
@@ -160,7 +160,7 @@ def _eval_diffraction_grid(
     sampled = compiled.sample_intensity_on_coords(
         coords_x,
         coords_y,
-        target_node_id=target_node_id,
+        intensity=intensity,
         step_x_mm=step_x_mm,
         step_y_mm=step_y_mm,
         preserve_subpixel_peak=True,
@@ -400,8 +400,11 @@ def simulate_camera_capture(
         coords_y = rcy + (np.arange(ny, dtype=np.float64) - 0.5 * (ny - 1)) * step_y_mm
 
     compiled_wavefront = None
+    stokes: dict[str, float] | None = None
     sim_warnings: list[str] = []
     if physics_engine == "diffraction":
+        from torch import no_grad
+
         from optilab.twin.bench_twin import compile_bench_wavefront
 
         compiled_wavefront = compile_bench_wavefront(
@@ -412,8 +415,14 @@ def simulate_camera_capture(
             target_node_id=target_id,
         )
         sim_warnings.extend(compiled_wavefront.sampling_warnings)
+        # Reuse the detector wavefield and its intensity even for tiled sensor readout.
+        with no_grad():
+            field = compiled_wavefront.forward_field()
+            intensity = compiled_wavefront.detector_intensity(field)
+            stokes = compiled_wavefront.detector_stokes(field)
         adu_img, slice_x_ideal = _eval_diffraction_grid(
             compiled=compiled_wavefront,
+            intensity=intensity,
             coords_x=coords_x,
             coords_y=coords_y,
             step_x_mm=step_x_mm,
@@ -427,7 +436,6 @@ def simulate_camera_capture(
             read_noise_e=read_noise_e,
             max_adu=max_adu,
             seed=seed,
-            target_node_id=target_id,
             total_source_electrons=total_source_electrons,
             dark_e=dark_e,
         )
@@ -471,6 +479,7 @@ def simulate_camera_capture(
         if compiled_wavefront is not None:
             ov_img, _ = _eval_diffraction_grid(
                 compiled=compiled_wavefront,
+                intensity=intensity,
                 coords_x=ov_cx,
                 coords_y=ov_cy,
                 step_x_mm=ov_step_x,
@@ -484,7 +493,6 @@ def simulate_camera_capture(
                 read_noise_e=read_noise_e,
                 max_adu=max_adu,
                 seed=seed,
-                target_node_id=target_id,
                 total_source_electrons=total_source_electrons,
                 dark_e=dark_e,
             )
@@ -526,6 +534,7 @@ def simulate_camera_capture(
         if compiled_wavefront is not None:
             m_adu, _ = _eval_diffraction_grid(
                 compiled=compiled_wavefront,
+                intensity=intensity,
                 coords_x=mx,
                 coords_y=my,
                 step_x_mm=m_step,
@@ -539,7 +548,6 @@ def simulate_camera_capture(
                 read_noise_e=read_noise_e,
                 max_adu=max_adu,
                 seed=seed,
-                target_node_id=target_id,
                 total_source_electrons=total_source_electrons,
                 dark_e=dark_e,
             )
@@ -641,6 +649,7 @@ def simulate_camera_capture(
         "view_mode": view_mode,
         "physics_engine": physics_engine,
         "warnings": sim_warnings,
+        **({"stokes": stokes} if stokes is not None else {}),
         "is_large_frame": is_large,
         "woi": {
             "x0_mm": round(float(coords_x[0] - 0.5 * step_x_mm), 4),

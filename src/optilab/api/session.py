@@ -22,14 +22,20 @@ from optilab.cad.constraints import (
     CoaxialConstraint,
     EscapedRay,
     InstrumentNode,
+    LENS_FOCAL_DEFAULTS_MM,
+    LENS_KINDS,
+    LensKind,
     MirrorReflectionConstraint,
     OpticalBenchAssembly,
+    POLARIZATION_KINDS,
+    PolarizationKind,
     TablePlaneConstraint,
     make_aperture,
     make_beamsplitter,
     make_camera,
     make_laser_source,
     make_mirror,
+    make_polarization_optic,
     make_slm,
     make_thin_lens,
 )
@@ -59,6 +65,54 @@ from optilab.twin.bench_twin import (
 )
 
 
+def _inline_port_specs() -> list[dict[str, Any]]:
+    return [
+        {"name": "in", "local_position": [0, 0, 0], "local_direction": [-1, 0, 0]},
+        {"name": "out", "local_position": [0, 0, 0], "local_direction": [1, 0, 0]},
+    ]
+
+
+def _lens_registry_entry(kind: LensKind, label: str, short_tag: str) -> dict[str, Any]:
+    return {
+        "kind": kind,
+        "label": label,
+        "short_tag": short_tag,
+        "category": "Refractive",
+        "ports": _inline_port_specs(),
+        "default_params": {"focal_length_mm": LENS_FOCAL_DEFAULTS_MM[kind], "aperture_radius_mm": 12.7},
+        "param_fields": [
+            {"key": "focal_length_mm", "label": "焦距 f", "unit": "mm", "step": 10.0, "min": -1000.0, "max": 2000.0, "disallow_zero": True},
+            {"key": "aperture_radius_mm", "label": "通光半径", "unit": "mm", "step": 1.0, "min": 2.0, "max": 50.0, "disallow_zero": True},
+        ],
+        "footprint_mm": {"length": 8.0, "width": 28.0},
+    }
+
+
+def _polarization_registry_entry(kind: PolarizationKind, label: str, short_tag: str) -> dict[str, Any]:
+    is_polarizer = kind == "polarizer"
+    defaults = {"aperture_radius_mm": 12.7, "axis_angle_deg": 0.0}
+    if is_polarizer:
+        defaults["extinction_ratio"] = 0.0
+        effect_field = {"key": "extinction_ratio", "label": "漏光功率比", "unit": "", "step": 0.001, "min": 0.0, "max": 1.0}
+    else:
+        defaults["retardance_deg"] = 180.0 if kind == "half_wave_plate" else 90.0
+        effect_field = {"key": "retardance_deg", "label": "慢轴相位延迟", "unit": "°", "step": 1.0, "min": -720.0, "max": 720.0}
+    return {
+        "kind": kind,
+        "label": label,
+        "short_tag": short_tag,
+        "category": "Polarization",
+        "ports": _inline_port_specs(),
+        "default_params": defaults,
+        "param_fields": [
+            {"key": "aperture_radius_mm", "label": "通光半径", "unit": "mm", "step": 1.0, "min": 0.1, "max": 50.0, "disallow_zero": True},
+            {"key": "axis_angle_deg", "label": "透光轴" if is_polarizer else "快轴", "unit": "°", "step": 1.0, "min": -180.0, "max": 180.0},
+            effect_field,
+        ],
+        "footprint_mm": {"length": 8.0, "width": 28.0},
+    }
+
+
 COMPONENT_REGISTRY: list[dict[str, Any]] = [
     {
         "kind": "laser",
@@ -66,31 +120,23 @@ COMPONENT_REGISTRY: list[dict[str, Any]] = [
         "short_tag": "LASER",
         "category": "Sources",
         "ports": [{"name": "out", "local_position": [0, 0, 0], "local_direction": [1, 0, 0]}],
-        "default_params": {"wavelength_nm": 632.8, "waist_radius_mm": 0.5, "m2": 1.0, "power_mw": 10.0},
+        "default_params": {
+            "wavelength_nm": 632.8, "waist_radius_mm": 0.5, "m2": 1.0, "power_mw": 10.0,
+            "polarization_angle_deg": 0.0, "polarization_phase_deg": 0.0,
+        },
         "param_fields": [
             {"key": "wavelength_nm", "label": "波长 λ", "unit": "nm", "step": 10.0, "min": 200.0, "max": 2000.0, "disallow_zero": True},
-            {"key": "waist_radius_mm", "label": "束腰 w₀", "unit": "mm", "step": 0.05, "min": 0.05, "max": 10.0, "disallow_zero": True},
+            {"key": "waist_radius_mm", "label": "束腰 w₀", "unit": "mm", "step": 0.0001, "min": 0.0001, "max": 10.0, "disallow_zero": True},
             {"key": "m2", "label": "光束质量 M²", "unit": "", "step": 0.05, "min": 1.0, "max": 5.0, "disallow_zero": True},
             {"key": "power_mw", "label": "光功率 P", "unit": "mW", "step": 1.0, "min": 0.001, "max": 100000.0, "disallow_zero": True},
+            {"key": "polarization_angle_deg", "label": "偏振振幅角", "unit": "°", "step": 1.0, "min": -180.0, "max": 180.0},
+            {"key": "polarization_phase_deg", "label": "偏振相位差", "unit": "°", "step": 1.0, "min": -360.0, "max": 360.0},
         ],
         "footprint_mm": {"length": 46.0, "width": 24.0},
     },
-    {
-        "kind": "lens",
-        "label": "薄透镜 (Thin Lens)",
-        "short_tag": "LENS",
-        "category": "Refractive",
-        "ports": [
-            {"name": "in", "local_position": [0, 0, 0], "local_direction": [-1, 0, 0]},
-            {"name": "out", "local_position": [0, 0, 0], "local_direction": [1, 0, 0]},
-        ],
-        "default_params": {"focal_length_mm": 100.0, "aperture_radius_mm": 12.7},
-        "param_fields": [
-            {"key": "focal_length_mm", "label": "焦距 f", "unit": "mm", "step": 10.0, "min": -1000.0, "max": 2000.0, "disallow_zero": True},
-            {"key": "aperture_radius_mm", "label": "通光半径", "unit": "mm", "step": 1.0, "min": 2.0, "max": 50.0, "disallow_zero": True},
-        ],
-        "footprint_mm": {"length": 8.0, "width": 28.0},
-    },
+    _lens_registry_entry("lens", "薄透镜 (Thin Lens)", "LENS"),
+    _lens_registry_entry("collimator", "准直器 (Collimator)", "COLL"),
+    _lens_registry_entry("collector", "收光器 (Collector)", "COLLECT"),
     {
         "kind": "camera",
         "label": "相机 (Camera)",
@@ -135,9 +181,16 @@ COMPONENT_REGISTRY: list[dict[str, Any]] = [
         "short_tag": "MIR",
         "category": "Reflective",
         "ports": [{"name": "normal", "local_position": [0, 0, 0], "local_direction": [-1, 0, 0]}],
-        "default_params": {"aperture_radius_mm": 12.7},
+        "default_params": {
+            "aperture_radius_mm": 12.7,
+            "reflectance_s": 1.0, "reflectance_p": 1.0, "phase_s_deg": 0.0, "phase_p_deg": 180.0,
+        },
         "param_fields": [
             {"key": "aperture_radius_mm", "label": "镜面半径", "unit": "mm", "step": 1.0, "min": 2.0, "max": 50.0, "disallow_zero": True},
+            {"key": "reflectance_s", "label": "s 功率反射率", "unit": "", "step": 0.01, "min": 0.0, "max": 1.0},
+            {"key": "reflectance_p", "label": "p 功率反射率", "unit": "", "step": 0.01, "min": 0.0, "max": 1.0},
+            {"key": "phase_s_deg", "label": "s 反射相位", "unit": "°", "step": 1.0, "min": -360.0, "max": 360.0},
+            {"key": "phase_p_deg", "label": "p 反射相位", "unit": "°", "step": 1.0, "min": -360.0, "max": 360.0},
         ],
         "footprint_mm": {"length": 8.0, "width": 28.0},
     },
@@ -159,6 +212,8 @@ COMPONENT_REGISTRY: list[dict[str, Any]] = [
             "max_phase_rad": round(2.0 * math.pi, 4),
             "res_x": 512.0,
             "res_y": 512.0,
+            "polarization_selective": 0.0,
+            "modulation_axis_deg": 0.0,
         },
         "param_fields": [
             {"key": "aperture_radius_mm", "label": "有效半径", "unit": "mm", "step": 0.5, "min": 1.0, "max": 25.0, "disallow_zero": True},
@@ -169,6 +224,8 @@ COMPONENT_REGISTRY: list[dict[str, Any]] = [
             {"key": "max_phase_rad", "label": "最大相移 (2π≈6.283)", "unit": "rad", "step": 0.2, "min": 0.5, "max": 12.6, "disallow_zero": True},
             {"key": "res_x", "label": "芯片宽 X", "unit": "px", "step": 64.0, "min": 32.0, "max": 4096.0, "disallow_zero": True},
             {"key": "res_y", "label": "芯片高 Y", "unit": "px", "step": 64.0, "min": 32.0, "max": 4096.0, "disallow_zero": True},
+            {"key": "polarization_selective", "label": "偏振选择 (0 关闭 / 1 开启)", "unit": "", "step": 1.0, "min": 0.0, "max": 1.0},
+            {"key": "modulation_axis_deg", "label": "调制轴 (相对局部横轴)", "unit": "°", "step": 1.0, "min": -180.0, "max": 180.0},
         ],
         "footprint_mm": {"length": 12.0, "width": 24.0},
     },
@@ -204,6 +261,9 @@ COMPONENT_REGISTRY: list[dict[str, Any]] = [
         ],
         "footprint_mm": {"length": 10.0, "width": 28.0},
     },
+    _polarization_registry_entry("polarizer", "线偏振片 (Polarizer)", "POL"),
+    _polarization_registry_entry("half_wave_plate", "半波片 (HWP)", "HWP"),
+    _polarization_registry_entry("quarter_wave_plate", "四分之一波片 (QWP)", "QWP"),
 ]
 
 REGISTRY_BY_KIND: dict[str, dict[str, Any]] = {item["kind"]: item for item in COMPONENT_REGISTRY}
@@ -319,6 +379,8 @@ def validate_node_param(kind: str, key: str, value: float) -> float:
     val = float(value)
     if not math.isfinite(val):
         raise ValueError(f"Parameter '{key}' must be finite.")
+    if kind == "slm" and key == "polarization_selective" and val not in (0.0, 1.0):
+        raise ValueError("SLM polarization_selective must be 0 (off) or 1 (on).")
     fields = {f["key"]: f for f in REGISTRY_BY_KIND[kind]["param_fields"]}
     if key in fields:
         spec = fields[key]
@@ -346,8 +408,8 @@ def build_assembly_from_dicts(
             ry=float(p_dict.get("ry", 0.0)),
             rz=float(p_dict.get("rz", 0.0)),
         )
-        p = {k: float(v) for k, v in ns.get("params", {}).items()}
         kind = ns["kind"]
+        p = {k: validate_node_param(kind, k, v) for k, v in ns.get("params", {}).items()}
         nid = ns["id"]
         fixed = bool(ns.get("fixed", False))
 
@@ -360,14 +422,17 @@ def build_assembly_from_dicts(
                 waist_radius_mm=p.get("waist_radius_mm", 0.5),
                 m2=p.get("m2", 1.0),
                 power_mw=p.get("power_mw", 10.0),
+                polarization_angle_deg=p.get("polarization_angle_deg", 0.0),
+                polarization_phase_deg=p.get("polarization_phase_deg", 0.0),
             )
-        elif kind == "lens":
+        elif kind in LENS_KINDS:
             node = make_thin_lens(
                 nid,
-                focal_length_mm=p.get("focal_length_mm", 100.0),
+                focal_length_mm=p.get("focal_length_mm"),
                 aperture_radius_mm=p.get("aperture_radius_mm", 12.7),
                 pose=pose,
                 fixed=fixed,
+                kind=kind,
             )
         elif kind == "mirror":
             node = make_mirror(
@@ -376,10 +441,18 @@ def build_assembly_from_dicts(
                 roc_mm=p.get("roc_mm", float("inf")),
                 pose=pose,
                 fixed=fixed,
+                reflectance_s=p.get("reflectance_s", 1.0),
+                reflectance_p=p.get("reflectance_p", 1.0),
+                phase_s_deg=p.get("phase_s_deg", 0.0),
+                phase_p_deg=p.get("phase_p_deg", 180.0),
             )
         elif kind == "slm":
-            geom_mode = ns.get("geometry_mode", "transmissive")
-            mod_mode = ns.get("modulation_mode", "phase")
+            geom_mode = ns.get("geometry_mode")
+            mod_mode = ns.get("modulation_mode")
+            if geom_mode is None:
+                geom_mode = "transmissive"
+            if mod_mode is None:
+                mod_mode = "phase"
             if geom_mode not in ("transmissive", "reflective"):
                 raise ValueError(f"Invalid SLM geometry_mode '{geom_mode}'.")
             if mod_mode not in ("phase", "amplitude"):
@@ -393,6 +466,8 @@ def build_assembly_from_dicts(
                 geometry_mode=geom_mode,
                 modulation_mode=mod_mode,
                 phase_layers=ns.get("phase_layers", []),
+                polarization_selective=p.get("polarization_selective", 0.0),
+                modulation_axis_deg=p.get("modulation_axis_deg", 0.0),
             )
         elif kind == "camera":
             node = make_camera(
@@ -421,10 +496,19 @@ def build_assembly_from_dicts(
                 pose=pose,
                 fixed=fixed,
             )
+        elif kind in POLARIZATION_KINDS:
+            node = make_polarization_optic(
+                nid,
+                kind,
+                aperture_radius_mm=p.get("aperture_radius_mm", 12.7),
+                axis_angle_deg=p.get("axis_angle_deg", 0.0),
+                pose=pose,
+                fixed=fixed,
+                extinction_ratio=p.get("extinction_ratio", 0.0),
+                retardance_deg=p.get("retardance_deg"),
+            )
         else:
             raise ValueError(f"Unsupported instrument kind: {kind}")
-        for k, v in p.items():
-            validate_node_param(kind, k, v)
         node.params.update(p)
         assembly.add_node(node)
 
@@ -949,8 +1033,9 @@ class SharedProjectSession:
                     if axis in pose and pose[axis] is not None:
                         node["pose"][axis] = float(pose[axis])
             if params:
+                node_params = node.setdefault("params", {})
                 for k, v in params.items():
-                    node["params"][k] = validate_node_param(node["kind"], k, float(v))
+                    node_params[k] = validate_node_param(node["kind"], k, float(v))
             if error_spec is not None:
                 merged_err = dict(node.get("error_spec") or DEFAULT_ERROR_SPEC)
                 merged_err.update(error_spec)
@@ -1161,11 +1246,11 @@ class SharedProjectSession:
             sensitivities: list[dict[str, Any]] = []
             # Sensitivity to lens focal lengths
             for idx, n in enumerate(self._project["nodes"]):
-                if n["kind"] == "lens":
-                    f0 = float(n["params"].get("focal_length_mm", 100.0))
+                if n["kind"] in LENS_KINDS:
+                    f0 = float(n.get("params", {}).get("focal_length_mm", LENS_FOCAL_DEFAULTS_MM[n["kind"]]))
                     df = max(1.0, abs(f0) * 0.01)
                     p_plus = copy.deepcopy(self._project)
-                    p_plus["nodes"][idx]["params"]["focal_length_mm"] = f0 + df
+                    p_plus["nodes"][idx].setdefault("params", {})["focal_length_mm"] = f0 + df
                     res_p = eval_for_project(p_plus)
                     if res_p is not None:
                         sensitivities.append(
@@ -1898,7 +1983,7 @@ class SharedProjectSession:
                 infer_id = infer_node_id
             else:
                 downstream_lens = next(
-                    (nid for nid in chain_ids[slm_pos + 1 :] if assembly.nodes[nid].kind == "lens"),
+                    (nid for nid in chain_ids[slm_pos + 1 :] if assembly.nodes[nid].kind in LENS_KINDS),
                     None,
                 )
                 infer_id = downstream_lens if downstream_lens is not None else sid

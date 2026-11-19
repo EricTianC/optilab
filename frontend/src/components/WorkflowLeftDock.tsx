@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import { describeConstraint } from "../domain/commands";
-import { COMPONENT_PALETTE_ORDER, COMPONENT_REGISTRY } from "../domain/registry";
+import { COMPONENT_PALETTE_ORDER, COMPONENT_REGISTRY, isLensKind } from "../domain/registry";
 import type { HardwareMode } from "../domain/types";
 import { useOpticalBenchStore } from "../store/useOpticalBenchStore";
 
@@ -38,7 +38,7 @@ export const WorkflowLeftDock: React.FC = () => {
   );
   const calibratableNodes = project.nodes.filter((n) => n.kind !== "laser" && n.kind !== "camera");
   const defaultInferId =
-    calibratableNodes.find((n) => n.kind === "lens")?.id ??
+    calibratableNodes.find((n) => isLensKind(n.kind))?.id ??
     calibratableNodes.find((n) => n.kind === "slm")?.id ??
     calibratableNodes[0]?.id ??
     "";
@@ -88,13 +88,15 @@ export const WorkflowLeftDock: React.FC = () => {
             >
               元件库 · 点击后放置于 2D 平台
             </div>
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 5 }}>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 5 }}>
               {COMPONENT_PALETTE_ORDER.map((kind) => {
                 const meta = COMPONENT_REGISTRY[kind];
                 const isPlacing = activeTool === "place" && placingKind === kind;
                 return (
                   <button
                     key={kind}
+                    title={meta.label}
+                    aria-pressed={isPlacing}
                     onClick={() => setTool("place", kind)}
                     style={{
                       padding: "6px 6px",
@@ -143,6 +145,7 @@ export const WorkflowLeftDock: React.FC = () => {
                       display: "flex",
                       justifyContent: "space-between",
                       alignItems: "center",
+                      gap: 4,
                       padding: "4px 8px",
                       borderRadius: 4,
                       border: `1px solid ${isSel ? "#2563eb" : "transparent"}`,
@@ -152,11 +155,11 @@ export const WorkflowLeftDock: React.FC = () => {
                       cursor: "pointer",
                     }}
                   >
-                    <span>
+                    <span style={{ minWidth: 0, overflowWrap: "anywhere", textAlign: "left" }}>
                       <strong>{n.id}</strong>{" "}
                       <span style={{ color: "#64748b", fontSize: 10.5 }}>({n.kind})</span>
                     </span>
-                    <span style={{ fontSize: 10.5, color: "#64748b" }}>
+                    <span style={{ fontSize: 10.5, color: "#64748b", flexShrink: 0 }}>
                       {n.fixed ? "固定" : `${n.pose.x.toFixed(0)},${n.pose.y.toFixed(0)}`}
                     </span>
                   </button>

@@ -6,7 +6,7 @@ import gzip
 import base64
 import json
 import math
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 from fastapi import FastAPI, HTTPException, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
@@ -21,7 +21,7 @@ from optilab.api.session import (
     compute_bom_items,
 )
 from optilab.cad.alignment import display_escaped_rays
-from optilab.cad.constraints import EscapedRay
+from optilab.cad.constraints import EscapedRay, InstrumentKind
 from optilab.sim.gaussian import propagate_gaussian_workbench
 
 app = FastAPI(title="OptiLab CAD & Collaborative Agent API", version=__version__)
@@ -74,7 +74,7 @@ class PoseModel(BaseModel):
 
 class NodeSpec(BaseModel):
     id: str
-    kind: Literal["laser", "lens", "mirror", "slm", "camera", "aperture", "beamsplitter"]
+    kind: InstrumentKind
     pose: PoseModel = Field(default_factory=PoseModel)
     fixed: bool = False
     params: dict[str, float] = Field(default_factory=dict)
@@ -255,7 +255,7 @@ class HumanEscalationRequest(BaseModel):
     knob_instruction: str = ""
     severity: Literal["critical", "warning", "info"] = "critical"
 class SessionNodeAddRequest(BaseModel):
-    kind: Literal["laser", "lens", "mirror", "slm", "camera", "aperture", "beamsplitter"]
+    kind: InstrumentKind
     id: str | None = None
     pose: dict[str, float] | None = None
     fixed: bool = False
@@ -1110,16 +1110,16 @@ MCP_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "add_component",
-        "description": "Instantiate and place an optical component (laser, lens, camera, mirror, slm) onto the shared optical bench.",
+        "description": "Instantiate and place an optical component from the component registry onto the shared optical bench.",
         "inputSchema": {
             "type": "object",
             "required": ["kind"],
             "properties": {
-                "kind": {"type": "string", "enum": ["laser", "lens", "camera", "mirror", "slm"]},
+                "kind": {"type": "string", "enum": list(get_args(InstrumentKind))},
                 "id": {"type": "string"},
                 "pose": {"type": "object"},
                 "fixed": {"type": "boolean"},
-                "params": {"type": "object"},
+                "params": {"type": "object", "additionalProperties": {"type": "number"}},
                 "auto_table_plane": {"type": "boolean"},
             },
         },
@@ -1134,7 +1134,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "node_id": {"type": "string"},
                 "pose": {"type": "object"},
                 "fixed": {"type": "boolean"},
-                "params": {"type": "object"},
+                "params": {"type": "object", "additionalProperties": {"type": "number"}},
                 "error_spec": {"type": "object"},
                 "geometry_mode": {"type": "string", "enum": ["transmissive", "reflective"]},
                 "modulation_mode": {"type": "string", "enum": ["phase", "amplitude"]},
@@ -1518,26 +1518,19 @@ async def mcp_endpoint(req: MCPRequest) -> dict[str, Any]:
         elif tool_name == "get_bench_state":
             data = session.get_snapshot()
         elif tool_name == "add_component":
+            add_req = SessionNodeAddRequest.model_validate(args)
             data = session.add_node(
-                kind=args["kind"],
-                node_id=args.get("id"),
-                pose=args.get("pose"),
-                fixed=bool(args.get("fixed", False)),
-                params=args.get("params"),
-                auto_table_plane=bool(args.get("auto_table_plane", True)),
+                kind=add_req.kind,
+                node_id=add_req.id,
+                pose=add_req.pose,
+                fixed=add_req.fixed,
+                params=add_req.params,
+                auto_table_plane=add_req.auto_table_plane,
             )
             mutated = True
         elif tool_name == "patch_component":
-            data = session.patch_node(
-                node_id=args["node_id"],
-                pose=args.get("pose"),
-                fixed=args.get("fixed"),
-                params=args.get("params"),
-                error_spec=args.get("error_spec"),
-                geometry_mode=args.get("geometry_mode"),
-                modulation_mode=args.get("modulation_mode"),
-                phase_layers=args.get("phase_layers"),
-            )
+            patch = SessionNodePatchRequest.model_validate(args)
+            data = session.patch_node(node_id=args["node_id"], **patch.model_dump())
             mutated = True
         elif tool_name == "align_to_target":
             data = session.align_to_target(**AlignToTargetRequest.model_validate(args).model_dump())

@@ -192,11 +192,12 @@ $$
    - `optilab.cad.constraints` 支持分光镜 `beamsplitter` 多支路 DAG 追踪与圆形/矩形光阑 `aperture`；
    - `optilab.devices.slm` 与 `SLMPhaseModal` 支持 `transmissive`/`reflective` 几何模式、`phase`/`amplitude` 调制模式、非破坏性基底平坦化修正（`base_correction_rad` + `v_2pi`）、`grating`/`lens`/`vortex`/`zernike`/`custom` 可叠加图层栈、Python `slm.set_phase()` / MCP `slm_set_phase` 以及 1:1 8-bit PNG/BMP 导出；
    - `optilab.twin.bench_twin.compile_bench_wavefront` 直接将当前 CAD 装配体编译为 PyTorch 可微计算图（支持 `bl_asm` 与无混叠 `scaled_frft`）。
+   - `COLL` / `COLLECT` 复用等效薄透镜模型。衍射路径可使用双分量 Jones 场，模拟线偏振片、波片、镜面 s/p 响应和按偏振轴调制的 SLM；DAG 各支路在探测面统一偏振基底后相干叠加，再计算强度和积分 Stokes。高斯与公差分析仍走标量模型。
 4. **虚实桥接、跨平台设备抽象层、在位探针标定与多 Agent 协同**：
    - `optilab.devices.bridge.HardwareBridgeManager` 支持 `twin_sim`、`virtual_rig`（隐藏真实装调偏差）、`local_driver`（同进程插件式 `SLMHardwareAdapter` / `CameraHardwareAdapter`，兼容 `slmsuite`、`Callable*` 钩子或动态 `"module:factory"`）与 `external_stream`（配合 `HardwareStreamWorker` 实现跨进程/跨主机帧版本同步）；
    - 原生支持 `setup.npz`（傅里叶频域仿射矩阵 $M, b$ 与基底相位修正）双向读写、离轴一级信号 ROI 自动曝光、未平均单帧防饱和与暗场扣除；
    - 支持 5 帧 SLM-Camera 相位多样性探针在位反演（`/api/v1/session/calibrate-probes`）与基于实测位形的目标波前优化（`/api/v1/session/synthesize-target`：单焦点、$3\times 3$ 点阵、平顶光斑 Top-Hat、涡旋光环）；
    - 提供服务端托管 60 步撤销栈、`.optilab_projects/*.optilab.json` 持久化、WebSocket 广播（`/api/v1/session/ws`）及标准 MCP JSON-RPC 2.0（`/api/v1/mcp`，共 35 个工具，含人工介入升级通知 `request_human_intervention`）。
 5. **后续演进边界**：
-   - 偏振分光（`PBS` / Jones 矢量传输）待后续按偏振敏感实验扩展。
+   - 偏振分束器 `PBS`、部分相干和真实镀膜色散待扩展；普通分光器在两种偏振上使用同一个分光系数。
 6. **工程交接与实机接入**：见 [运行手册](HANDOFF.md) 与 [设备抽象层与 Windows 实测接入指南](HARDWARE_ABSTRACTION_AND_WINDOWS_GUIDE.md)。
