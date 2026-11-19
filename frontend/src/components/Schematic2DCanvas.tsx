@@ -28,6 +28,7 @@ export const Schematic2DCanvas: React.FC = () => {
     selectedNodeId,
     selectedConstraintId,
     segments,
+    escapedRays,
     beamSamples,
     solveReport,
     toleranceReport,
@@ -111,17 +112,26 @@ export const Schematic2DCanvas: React.FC = () => {
       minY = Math.min(minY, n.pose.y - 75);
       maxY = Math.max(maxY, n.pose.y + 75);
     }
+    for (const ray of escapedRays) {
+      for (const [x, y] of [ray.start_mm, ray.end_mm]) {
+        if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+        minX = Math.min(minX, x);
+        maxX = Math.max(maxX, x);
+        minY = Math.min(minY, y);
+        maxY = Math.max(maxY, y);
+      }
+    }
     const spanX = Math.max(120, maxX - minX);
     const spanY = Math.max(120, maxY - minY);
     const padW = Math.max(120, size.width - 70);
     const padH = Math.max(120, size.height - 70);
-    const nextScale = Math.min(2.4, Math.max(0.45, Math.min(padW / spanX, padH / spanY)));
+    const nextScale = Math.min(2.4, Math.max(escapedRays.length ? 0.35 : 0.45, Math.min(padW / spanX, padH / spanY)));
     setCam({
       x: 0.5 * (minX + maxX),
       y: 0.5 * (minY + maxY),
       scale: nextScale,
     });
-  }, [project.nodes, size.width, size.height]);
+  }, [escapedRays, project.nodes, size.width, size.height]);
 
   // Auto-fit when preset/project switches or viewport initializes
   const lastFitKeyRef = useRef<string>("");
@@ -259,6 +269,10 @@ export const Schematic2DCanvas: React.FC = () => {
 
   const laserNode = project.nodes.find((n) => n.kind === "laser");
   const beamColor = wavelengthToColor(laserNode?.params.wavelength_nm ?? 632.8);
+  const detectedSegments = useMemo(() => {
+    const cameraIds = new Set(project.nodes.filter((node) => node.kind === "camera").map((node) => node.id));
+    return segments.filter((segment) => cameraIds.has(segment.to_node_id));
+  }, [project.nodes, segments]);
 
   // Build 2D Gaussian beam envelope polygons grouped by optical branch
   const beamBranchPolygons = useMemo(() => {
@@ -932,6 +946,47 @@ export const Schematic2DCanvas: React.FC = () => {
         {/* Optical Component Symbols */}
         {project.nodes.map((n) => renderComponentSymbol(n))}
 
+        {/* Escaped branches are annotations, not traced segments or Gaussian samples. */}
+        {escapedRays.map((ray) => {
+          const p1 = worldToScreen(ray.start_mm[0], ray.start_mm[1]);
+          const p2 = worldToScreen(ray.end_mm[0], ray.end_mm[1]);
+          const dx = p2.sx - p1.sx;
+          const dy = p2.sy - p1.sy;
+          const vertical = Math.hypot(ray.direction[0], ray.direction[1]) < 1e-6;
+          const arrowX = p1.sx + dx * 0.64;
+          const arrowY = p1.sy + dy * 0.64;
+          const head = Math.max(4, Math.min(8, Math.hypot(dx, dy) / 3));
+          return (
+            <g key={`escaped:${ray.from_node_id}:${ray.branch_id}`} pointerEvents="none">
+              <line x1={p1.sx} y1={p1.sy} x2={p2.sx} y2={p2.sy} stroke="#b45309" strokeWidth={2} strokeDasharray="8 5" />
+              {vertical ? (
+                <text x={arrowX + 9} y={arrowY + 4} textAnchor="middle" fontSize={13} fill="#92400e" stroke="#ffffff" strokeWidth={3} paintOrder="stroke">
+                  {ray.direction[2] > 0 ? "⊙" : "⊗"}
+                </text>
+              ) : (
+                <path
+                  d={`M ${-head} ${-head / 2} L 0 0 L ${-head} ${head / 2}`}
+                  transform={`translate(${arrowX} ${arrowY}) rotate(${Math.atan2(dy, dx) * 180 / Math.PI})`}
+                  fill="none" stroke="#b45309" strokeWidth={2}
+                />
+              )}
+              <text x={arrowX + (vertical ? 18 : 0)} y={arrowY - (vertical ? 0 : 10)} textAnchor={vertical ? "start" : "middle"} fontSize={11} fontWeight={600} fill="#92400e" stroke="#ffffff" strokeWidth={3} paintOrder="stroke">
+                {ray.branch_id} · 逸出
+              </text>
+            </g>
+          );
+        })}
+        {detectedSegments.map((segment, index) => {
+          const p1 = worldToScreen(segment.start_mm[0], segment.start_mm[1]);
+          const p2 = worldToScreen(segment.end_mm[0], segment.end_mm[1]);
+          return (
+            <text key={`detected:${index}`} x={(p1.sx + p2.sx) / 2} y={(p1.sy + p2.sy) / 2 + 16}
+              textAnchor="middle" fontSize={11} fontWeight={600} fill="#166534" stroke="#ffffff" strokeWidth={3} paintOrder="stroke" pointerEvents="none">
+              {segment.branch_id ?? "main"} · 到达 {segment.to_node_id}
+            </text>
+          );
+        })}
+
         {/* Dedicated Top-Most Port Picking Layer (Design stage only) */}
         {isDesignStage && project.nodes.map((node) => {
           const meta = COMPONENT_REGISTRY[node.kind];
@@ -1170,6 +1225,26 @@ export const Schematic2DCanvas: React.FC = () => {
         >
           适配 (F)
         </button>
+      </div>
+
+      <div
+        role="status"
+        title="琥珀色虚线表示该出射分支未命中下游元件"
+        style={{
+          position: "absolute",
+          top: 44,
+          right: 10,
+          padding: "3px 8px",
+          borderRadius: 4,
+          border: "1px solid #cbd5e1",
+          background: "rgba(255, 255, 255, 0.92)",
+          fontSize: 11,
+          color: "#475569",
+        }}
+      >
+        <span style={{ color: "#166534" }}>到达相机 {detectedSegments.length}</span>
+        {" · "}
+        <span style={{ color: "#92400e" }}>出射逸出 {escapedRays.length}</span>
       </div>
 
       {/* Bottom-left coordinate & scale bar */}

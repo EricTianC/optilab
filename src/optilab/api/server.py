@@ -230,6 +230,15 @@ class SessionNodePatchRequest(BaseModel):
     phase_layers: list[dict[str, Any]] | None = None
 
 
+class AlignToTargetRequest(BaseModel):
+    node_id: str
+    target_node_id: str
+    mode: Literal["aim", "place_target"] = "aim"
+    branch_id: str | None = None
+    project_id: str | None = None
+    expected_revision: int | None = None
+
+
 class SLMSetPhaseRequest(BaseModel):
     phase: list[list[float]]
     wrap: bool = True
@@ -445,6 +454,18 @@ async def session_patch_node(node_id: str, req: SessionNodePatchRequest) -> dict
             modulation_mode=req.modulation_mode,
             phase_layers=req.phase_layers,
         )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    await ws_hub.broadcast(snap)
+    return snap
+
+
+@app.post("/api/v1/session/align")
+async def session_align_to_target(req: AlignToTargetRequest) -> dict[str, Any]:
+    try:
+        snap = session.align_to_target(**req.model_dump())
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
@@ -926,6 +947,11 @@ MCP_TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "align_to_target",
+        "description": "In design stage, aim a laser or reflector at a target, or place a target on a selected outgoing branch. Keeps existing constraints and SLM settings.",
+        "inputSchema": AlignToTargetRequest.model_json_schema(),
+    },
+    {
         "name": "remove_component",
         "description": "Remove an optical component and its attached constraints from the shared bench.",
         "inputSchema": {
@@ -1275,6 +1301,9 @@ async def mcp_endpoint(req: MCPRequest) -> dict[str, Any]:
                 modulation_mode=args.get("modulation_mode"),
                 phase_layers=args.get("phase_layers"),
             )
+            mutated = True
+        elif tool_name == "align_to_target":
+            data = session.align_to_target(**AlignToTargetRequest.model_validate(args).model_dump())
             mutated = True
         elif tool_name == "remove_component":
             data = session.remove_node(args["node_id"])

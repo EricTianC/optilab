@@ -15,9 +15,11 @@ import numpy as np
 from scipy.optimize import least_squares
 import torch
 
+from optilab.cad.alignment import display_escaped_rays, plan_alignment
 from optilab.cad.constraints import (
     AxialDistanceConstraint,
     CoaxialConstraint,
+    EscapedRay,
     InstrumentNode,
     MirrorReflectionConstraint,
     OpticalBenchAssembly,
@@ -600,9 +602,11 @@ class SharedProjectSession:
                     n["pose"] = solved_poses[n["id"]]
 
         has_laser = any(n.kind == "laser" for n in assembly.nodes.values())
-        segments = assembly.trace_optical_axis() if has_laser else []
+        escaped_rays: list[EscapedRay] = []
+        segments = assembly.trace_optical_axis(escaped_rays=escaped_rays) if has_laser else []
         self._solve_report = solve_dict
         self._segments = [s.to_dict() for s in segments]
+        self._escaped_rays = display_escaped_rays(escaped_rays, self._project["bench"])
 
         if segments:
             gauss = propagate_gaussian_workbench(assembly, sample_points_per_segment=28)
@@ -664,6 +668,7 @@ class SharedProjectSession:
             "projects": self._list_projects_locked(),
             "solve_report": copy.deepcopy(self._solve_report),
             "segments": copy.deepcopy(self._segments),
+            "escaped_rays": copy.deepcopy(self._escaped_rays),
             "gaussian_result": copy.deepcopy(self._gaussian_result),
             "tolerance_report": copy.deepcopy(self._tolerance_report),
             "camera_preview": copy.deepcopy(self._camera_preview),
@@ -897,6 +902,24 @@ class SharedProjectSession:
                 )
 
         return self._apply_mutation(f"add_node:{kind}", mutator)
+
+    def align_to_target(
+        self, node_id: str, target_node_id: str, mode: str = "aim",
+        branch_id: str | None = None, project_id: str | None = None,
+        expected_revision: int | None = None,
+    ) -> dict[str, Any]:
+        def mutator(draft: dict[str, Any]) -> None:
+            if _normalize_workflow_stage(draft.get("workflow_stage", "design")) != "design":
+                raise ValueError(_FROZEN_STAGE_ERROR)
+            if ((project_id is not None and project_id != self._project_id)
+                    or (expected_revision is not None and expected_revision != self._revision)):
+                raise ValueError("工程已切换或更新，请重新选择对准目标。")
+            assembly = build_assembly_from_dicts(draft["nodes"], draft["constraints"])
+            pose = plan_alignment(assembly, node_id, target_node_id, mode, branch_id)
+            changed_id = node_id if mode == "aim" else target_node_id
+            next(node for node in draft["nodes"] if node["id"] == changed_id)["pose"] = pose
+
+        return self._apply_mutation(f"align:{mode}:{node_id}->{target_node_id}", mutator)
 
     def patch_node(
         self,

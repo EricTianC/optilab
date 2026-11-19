@@ -300,6 +300,17 @@ export interface OpticalSegmentDTO {
   parent_segment_index?: number | null;
 }
 
+/** Display-only continuation of a traced branch with no downstream hit. */
+export interface EscapedRayDTO {
+  from_node_id: string;
+  branch_id: string;
+  branch_power: number;
+  parent_segment_index: number | null;
+  start_mm: [number, number, number];
+  end_mm: [number, number, number];
+  direction: [number, number, number];
+}
+
 export interface BeamSamplePointDTO {
   z_mm: number;
   position_mm: [number, number, number];

@@ -3,6 +3,7 @@ import { describeConstraint } from "../domain/commands";
 import { COMPONENT_REGISTRY, getNodePorts } from "../domain/registry";
 import type { SLMGeometryMode, SLMModulationMode } from "../domain/types";
 import { useOpticalBenchStore } from "../store/useOpticalBenchStore";
+import { DesignAlignmentPanel } from "./DesignAlignmentPanel";
 import { SLMPhaseModal } from "./SLMPhaseModal";
 const inputStyle: React.CSSProperties = {
   width: "100%",
@@ -105,6 +106,7 @@ export const PropertyManager: React.FC = () => {
   const {
     workflowStage,
     project,
+    projectId,
     selectedNodeId,
     selectedConstraintId,
     solveReport,
@@ -358,6 +360,8 @@ export const PropertyManager: React.FC = () => {
               </button>
             </div>
           )}
+
+          {!isGeometryFrozen && <DesignAlignmentPanel key={`${projectId}:${selectedNode.id}`} node={selectedNode} />}
 
           <div>
             <div style={{ fontSize: 11, fontWeight: 600, color: "#475569", marginBottom: 4 }}>

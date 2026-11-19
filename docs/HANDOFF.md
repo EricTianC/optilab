@@ -48,6 +48,8 @@ npx vite --host 127.0.0.1 --port 5173
 
 `external_stream` 不提供同步触发；自动 5 帧探针扫描返回 HTTP 409。采集前确认已收到目标相机的帧；`slm_phase_revision` 是服务端记录的版本号，不代表设备已上屏或该帧已完成同步验证。
 
+**未命中光线与目标对准（`design`）**：2D/3D 用琥珀色虚线指示未命中下一个元件的出射分支。快照中的 `escaped_rays` 只用于显示，不参与光束、容差或相机仿真。选择出射元件，在属性面板选择目标和出射分支（有多条时），可把目标放到选定光线上，或旋转激光器、反射镜、已设为反射式的 SLM 朝向目标。操作只修改一个元件的名义位姿、支持撤销，不改变约束或 SLM 相位图层；固定和约束冲突会被拒绝。
+
 ### 2.2 物理能量链路与相机辐射度标定
 - **激光功率**：`laser.params.power_mw` 单位 mW，默认 `10.0`，范围 `0.001–100000`。旧工程缺字段时回退到默认；实验比对用功率计实测值。端口光束表的 `after.power_mw` 是按分光与孔径损耗递推的名义估计。
 - **相机样例参数**：`exposure_ms=0.12`、`quantum_efficiency=0.55`（比例，不填百分数）、`nd_od=4`（透过率 `0.01%`）、`dark_current_e_per_s=2`、`exposure_gain=1`、`read_noise_e=3`、`full_well_ke=10`、`bit_depth=12`、`binning=1`。这些默认值不是特定型号的出厂标定；无衰减片设 `nd_od=0`。
@@ -84,6 +86,7 @@ npx vite --host 127.0.0.1 --port 5173
 | | `POST /api/v1/session/nodes` | 添加元件（仅 `design`） |
 | | `PATCH /api/v1/session/nodes/{node_id}` | 更新 `params`/`error_spec`/SLM 配置（`pose`/`fixed` 仅 `design`） |
 | | `DELETE /api/v1/session/nodes/{node_id}` | 删除元件（仅 `design`） |
+| | `POST /api/v1/session/align` | 仅 `design`：传入 `node_id`、`target_node_id`、`mode`（`aim` / `place_target`）；有多个出射分支时传 `branch_id`，可加 `project_id` 与 `expected_revision` 防止应用过期操作 |
 | | `POST /api/v1/session/constraints` | 添加约束（仅 `design`） |
 | | `PATCH /api/v1/session/constraints/{constraint_id}` | 修改约束（仅 `design`） |
 | | `DELETE /api/v1/session/constraints/{constraint_id}` | 删除约束（仅 `design`） |
@@ -112,9 +115,9 @@ npx vite --host 127.0.0.1 --port 5173
 
 相机参数由 `PATCH /api/v1/session/nodes/{node_id}` 的 `params` 更新。推帧请求包含 `width`、`height`、`bit_depth`、`adu_u16_b64`（行优先、无头、小端 `uint16`），可选 `exposure_ms`；解码长度必须等于 `width × height × 2`。以 `hardware/status` 的 `frame_seq` 确认服务端接收。相机二进制原帧可通过返回的 `raw_url` 下载；PNG 是 8-bit 灰度预览。
 
-### 3.2 MCP 工具清单（共 29 个）
+### 3.2 MCP 工具清单（共 30 个）
 - **状态与工程**：`list_component_registry`、`get_bench_state`、`list_projects`、`create_new_project`、`rename_project`、`open_project`、`set_workflow_stage`、`undo`、`redo`
-- **CAD 建模**：`add_component`、`patch_component`、`remove_component`、`add_constraint`、`patch_constraint`、`remove_constraint`
+- **CAD 建模**：`add_component`、`patch_component`、`remove_component`、`align_to_target`、`add_constraint`、`patch_constraint`、`remove_constraint`
 - **仿真与相机**：`evaluate_beam_merit`、`analyze_tolerance`、`simulate_camera_frame`
 - **SLM 控制**：`slm_get_preview`、`slm_set_phase`、`slm_set_layers`
 - **分诊与实机闭环**：`get_alignment_triage`、`apply_slm_alignment_compensation`、`configure_hardware_bridge`、`capture_hardware_frame`、`calibrate_as_built_from_probes`、`synthesize_slm_for_target`、`request_human_intervention`、`clear_human_intervention`
