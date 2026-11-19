@@ -10,7 +10,7 @@ OptiLab combines a SolidWorks/Qucs-S-style 2D/3D optical bench CAD workbench wit
 ## Environment & Commands
 
 - **Python virtualenv**: `.venv/` (managed by `uv`, Python 3.14).
-- **NixOS NVIDIA / OpenGL env**: `.envrc` sets `export LD_LIBRARY_PATH="/run/opengl-driver/lib:$LD_LIBRARY_PATH"`. Note: GPU0 on this workstation is `sm_50` (GeForce 940MX), while installed `torch==2.15.0+cu132` targets `sm_75+`, so PyTorch optical tensors default to `device="cpu"`.
+- **NixOS NVIDIA / OpenGL env**: `.envrc` adds `/run/opengl-driver/lib` to `LD_LIBRARY_PATH`. `default_torch_device("auto")` follows `torch.cuda.is_available()`; use CPU for a reproducible baseline or if CUDA initialization fails. See [handoff](docs/HANDOFF.md) for the verified environment.
 - **Wayland desktop tools**: `flake.nix` provides `grim`, `ydotool`/`ydotoold`, `wtype`, `wl-clipboard` (socket `.agent_works/ydotool.sock`).
 
 ```bash
@@ -26,7 +26,7 @@ LD_LIBRARY_PATH="/run/opengl-driver/lib:$LD_LIBRARY_PATH" .venv/bin/uvicorn opti
 # Frontend typecheck, build, and dev server
 cd frontend
 npx tsc --noEmit && npm run build
-npx vite --host 0.0.0.0 --port 5173
+npx vite --host 127.0.0.1 --port 5173
 ```
 
 ---
@@ -34,10 +34,10 @@ npx vite --host 0.0.0.0 --port 5173
 ## Repository Map
 
 - `src/optilab/core/se3.py`: `so3_exp`/`so3_log`, `se3_exp`/`se3_log`, `Pose6D` ($R = R_z R_y R_x$, mm & rad).
-- `src/optilab/cad/constraints.py`: `OpticalPort`, `InstrumentNode`, `make_laser_source`, `make_thin_lens`, `make_mirror`, `make_slm` (`transmissive`/`reflective`), `make_camera`, `make_aperture` (`circular`/`rectangular`), `make_beamsplitter`, `TablePlaneConstraint`, `CoaxialConstraint`, `AxialDistanceConstraint`, `MirrorReflectionConstraint`, `OpticalBenchAssembly.solve_constraints()`, and multi-branch DAG `trace_optical_axis()`.
-- `src/optilab/sim/gaussian.py`: Dual-plane astigmatic Gaussian `q` / ABCD propagation (`propagate_gaussian_workbench`).
+- `src/optilab/cad/constraints.py`: `OpticalPort`, `InstrumentNode`, `make_laser_source` (incl. `power_mw=10.0`), `make_thin_lens`, `make_mirror`, `make_slm` (`transmissive`/`reflective`), `make_camera`, `make_aperture` (`circular`/`rectangular`), `make_beamsplitter`, `TablePlaneConstraint`, `CoaxialConstraint`, `AxialDistanceConstraint`, `MirrorReflectionConstraint`, `OpticalBenchAssembly.solve_constraints()`, and multi-branch DAG `trace_optical_axis()`.
+- `src/optilab/sim/gaussian.py`: Dual-plane astigmatic Gaussian `q` / ABCD propagation & stage `power_mw` tracking (`propagate_gaussian_workbench`).
 - `src/optilab/sim/tolerance.py`: Phase A misaligned augmented ABCD ray/Gaussian propagation, 1σ Tornado sensitivity ranking, Monte Carlo spot diagram, and 3σ jitter envelope (`analyze_workbench_tolerance`).
-- `src/optilab/sim/camera_sim.py`: Physical camera sensor capture (`simulate_camera_capture` — exact `erf` pixel integration, `gaussian`/`diffraction` physics engines, `auto_roi`/`full_sensor`/`pixel_1to1`/`custom_fov`/`woi` view modes, shot/readout/dark-current noise, ADC bit-depth clipping, D4σ/centroid bias).
+- `src/optilab/sim/camera_sim.py`: `simulate_camera_capture` converts optical power to photoelectrons and ADU using exposure, QE, OD, gain and sensor noise. Exact Gaussian pixel integration; sampled diffraction irradiance. `measured_power_mw` is a simulated ADU-derived estimate, not an external camera measurement.
 - `src/optilab/sim/diffraction.py`: PyTorch differentiable BL-ASM (`angular_spectrum_propagate`, `FreeSpaceBLASMOp`, `ThinLensOp`, `ApertureOp`, `CustomWavefrontOp`), `pilot_frft_2d`, `synthesize_phase_layers_torch`, 15-mode OSA/ANSI Zernike aberrations, and `compute_autograd_jacobian`.
 - `src/optilab/devices/`: `slm.py` (`SLMDevice`, `synthesize_slm_pattern`, `encode_grayscale_png`, `make_phase_layer` for `grating`/`lens`/`zernike`/`vortex`/`custom` stacks) & `bridge.py` (`HardwareBridgeManager` supporting `twin_sim`, `virtual_rig`, `external_stream`).
 - `src/optilab/twin/`: `bench_twin.py` (`compile_bench_wavefront` -> `CompiledBenchWavefront` supporting `bl_asm` & `scaled_frft`, `SLMHardwareModel` with STE quantization/crosstalk/fill-factor/zero-order leakage, `CameraSensorModel`, `build_target_intensity_tensor`, `optimize_slm_to_target`, `infer_alignment_errors_from_camera`) & `triage.py` (`analyze_alignment_triage` 4-tier physical alignment triage & SLM Nyquist blaze budget).
@@ -45,18 +45,19 @@ npx vite --host 0.0.0.0 --port 5173
 - `src/optilab/api/server.py`: FastAPI REST (CAD, session, SLM preview/set-phase/export PNG, triage/compensate, hardware bridge/capture/push-frame, probe calibration, target synthesis, human escalation), `WS /api/v1/session/ws` live broadcast, and `POST /api/v1/mcp` JSON-RPC 2.0 endpoint.
 - `frontend/src/domain/`: `types.ts`, `registry.ts` (`COMPONENT_REGISTRY`), `commands.ts`.
 - `frontend/src/store/useOpticalBenchStore.ts`: Zustand store synced with `SharedProjectSession` via REST + WebSocket.
-- `frontend/src/components/`: `WorkflowLeftDock.tsx` (stage-aware component palette/tree, alignment triage cards, live rig/calibration/synthesis panel), `Schematic2DCanvas.tsx` (primary 2D editor), `OpticalBenchCanvas.tsx` (light-theme 3D preview), `PropertyManager.tsx` (`NumericDraftInput` + SLM/error drawers), `SLMPhaseModal.tsx` (PhaseLayer stack editor & 1:1 PNG export), `AnalysisDrawer.tsx` (`w(z)` hover/extrema, port table, BOM, Tornado+Spot tolerance, Camera ADU imaging & 1x/2x/4x magnifier).
+- `frontend/src/components/`: `WorkflowLeftDock.tsx` (stage-aware component palette/tree, alignment triage cards, live rig/calibration/synthesis panel), `Schematic2DCanvas.tsx` (primary 2D editor), `OpticalBenchCanvas.tsx` (light-theme 3D preview), `PropertyManager.tsx` (`NumericDraftInput` + SLM/error drawers), `SLMPhaseModal.tsx` (PhaseLayer stack editor & 1:1 PNG export), `AnalysisDrawer.tsx` (`w(z)` hover/extrema, port table with `power_mw`, BOM, Tornado+Spot tolerance, Camera ADU imaging with `measured_power_mw` & 1x/2x/4x magnifier).
+- `docs/`: [Architecture](docs/ARCHITECTURE_AND_TECH_STACK.md) and [handoff runbook](docs/HANDOFF.md): startup, project persistence, REST/MCP interfaces, camera calibration and verification.
 
 ---
 
 ## Architectural Invariants
 
 1. **Nominal CAD vs. Error Layer Separation & Stage Freeze**: Never write mechanical alignment tolerances or deterministic offsets (`error_spec`) into `node.pose`. `Pose6D` + `constraints` represent the ideal nominal geometry solved by `OpticalBenchAssembly`; `error_spec` is applied strictly as an orthogonal perturbation layer in `tolerance.py`, `camera_sim.py`, `triage.py`, and `bench_twin.py`. Outside `workflow_stage === "design"` (i.e. in `align` and `live`), nominal `pose` and `constraints` are frozen by `SharedProjectSession`.
-2. **Server-Authoritative Shared Session**: Interactive UI actions and external Agents (REST `/api/v1/session/...` or MCP `/api/v1/mcp`) mutate the same `SharedProjectSession`. Every mutation validates parameters against `COMPONENT_REGISTRY`, re-solves constraints (when in `design`), recomputes Gaussian/triage/SLM previews, persists to `.optilab_projects/`, and broadcasts a `session_snapshot` over `WS /api/v1/session/ws`.
+2. **Server-Authoritative Shared Session**: UI and MCP agents share one `SharedProjectSession`. Project edits validate parameters, re-solve in `design`, recompute analyses and persist to `.optilab_projects/`. REST and MCP mutation handlers broadcast JSON `session_snapshot` messages over `/api/v1/session/ws`. Hardware status, frame caches and human escalation are session state, not persisted project fields.
 3. **Safe Numeric Editing (`NumericDraftInput`)**: Do not trigger `PATCH` on intermediate keystrokes (e.g. `""` or `"-"`). Commit on `Enter` / `onBlur` after finite + non-zero + bounds checks, and do not follow `PATCH` with an unawaited `PUT` (`solveAndSimulate`) to avoid stale-state overwrite races.
 4. **2D Port Picking**: Physically `lens`/`slm` `.in` and `.out` ports coincide at local `(0,0,0)`. In `connect_coaxial` (`W`) and `dimension` (`D`) modes, `Schematic2DCanvas` offsets clickable handles `22 px` along their world directions in a top-most SVG overlay so ports remain independently selectable.
 5. **Known Boundaries / Future Work**:
-   - Optical topology supports multi-branch `beamsplitter` (`split_ratio`) DAGs with coherent summation in `bl_asm`, while polarization-dependent `PBS` / Jones calculus splitting is not yet modeled; `scaled_frft` auto-mode currently applies only to single-chain unperturbed paths (paths with `beamsplitter` or `perturbation_overrides` use `bl_asm`).
+   - `beamsplitter` supports scalar coherent summation in `bl_asm`, not PBS / Jones calculus. The compiler can select `scaled_frft` on paths without a beamsplitter; explicit runtime `perturbation_overrides` use `bl_asm`.
    - `SLM` supports `transmissive`/`reflective` geometry modes and `phase`/`amplitude` modulation modes (with `SLMHardwareModel` supporting `"complex"` internally; REST/UI currently expose `"phase"` and `"amplitude"`).
    - Live physical hardware connects through the HTTP `external_stream` bridge (`/api/v1/hardware/camera/{id}/push-frame` & `/api/v1/hardware/slm/{id}/active-pattern`) rather than bundled vendor camera/SLM SDK drivers.
    - Under `ydotool 1.0.4` on Niri Wayland, avoid `mousemove -a` (slams via `(0,0)` and triggers Niri Overview hot-corner); use bounded relative `mousemove -- dx dy`.

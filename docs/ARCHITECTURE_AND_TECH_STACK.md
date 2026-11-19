@@ -1,5 +1,7 @@
 # OptiLab CAD & Differentiable Optical Digital Twin — 方案设计与技术选型说明书
 
+启动、实机标定及接口速查见 [工程交接文档](HANDOFF.md)。
+
 ## 1. 系统总体愿景与分层架构
 
 **OptiLab** 是一套面向现代光学实验室的数字孪生与光路辅助设计（CAD + Differentiable Physics）平台，旨在打通“**机械约束排布 → 理想物理光场模拟 → 真实误差建模与 SLM/Camera 闭环数控优化**”三大核心闭环。
@@ -14,7 +16,7 @@
 |  - 约束树管理 (Coaxial / AxialDistance / Reflection / TablePlane)     |
 |  - 实时高斯光束双曲面三维包络与 2D 复振幅/光强/相位热力图渲染             |
 +-----------------------------------+-----------------------------------+
-                                    | REST (JSON) + WebSocket (ArrayBuffer)
+                                    | REST (JSON / binary) + WebSocket (JSON)
 +-----------------------------------v-----------------------------------+
 |  通信与状态同步层 (Backend API & Orchestration)                        |
 |  FastAPI + Pydantic v2 + Uvicorn + WebSocket + MCP JSON-RPC 2.0         |
@@ -44,7 +46,7 @@
 | **宏观光束引擎** | 正交双主截面高斯复参数 $q$ + 广义 ABCD 传输矩阵 | 纯光线追迹（Geometrical Ray Tracing） | 几毫秒内完成全光路计算，精准给出束腰 $w_0$、光斑 $w(z)$、曲率半径 $R(z)$、瑞利长度 $z_R$、Gouy 相位与斜入射像散，比纯几何光线追迹更贴合激光光路。 |
 | **精细波前传播引擎** | PyTorch 可微带限角谱法（BL-ASM）+ FFT2 | LightPipes (C++)、NumPy FFT | PyTorch 提供原生复数张量 `torch.complex64/128` 自动微分（Autograd），使光学传播与 SLM 相位图优化无缝统一在同一计算图，支持 GPU 加速。 |
 | **Web 3D 前端** | React 19 + `@react-three/fiber` + Three.js + Zustand | Qt/VTK 桌面端、Babylon.js | 浏览器零安装跨平台；Three.js 声明式场景图与 Zustand 状态树完美契合装配体约束编辑与光束参数实时绑定。 |
-| **服务端框架** | FastAPI + Pydantic v2 | Flask、gRPC | 强类型 Schema 校验（保证光学参数单位与物理量纲不出错），原生支持异步与 WebSocket 二进制数组推流。 |
+| **服务端框架** | FastAPI + Pydantic v2 | Flask、gRPC | Schema 校验与异步接口；WebSocket 广播会话快照，大帧通过 HTTP 下载。 |
 
 ---
 
@@ -60,8 +62,8 @@ $$
 
 典型元件端口定义如下：
 - **激光器（Laser）**：`out` 端口位于前端面中心，主方向 $\mathbf{d}_{\text{local}} = [1, 0, 0]^T$。
-- **薄透镜/波片/SLM 透射模型（Lens / Waveplate）**：`in` 端口 $\mathbf{d} = [-1, 0, 0]^T$（朝向来光方向），`out` 端口 $\mathbf{d} = [+1, 0, 0]^T$（朝向出射方向）。
-- **平面/球面反射镜（Mirror）**：`normal` 端口位于镜面反射中心，法向量指向镜面外侧 $\mathbf{n}_{\text{local}} = [1, 0, 0]^T$；反射后形成独立折叠光轴支路。
+- **薄透镜和透射式 SLM**：`in` 方向为 $[-1,0,0]^T$，`out` 方向为 $[1,0,0]^T$。
+- **反射镜、反射式 SLM**：`normal` 端口位于反射面中心，局部方向为 $[-1,0,0]^T$。
 - **相机（Camera）**：`in` 端口位于靶面中心，接收方向 $\mathbf{d}_{\text{local}} = [-1, 0, 0]^T$。
 
 ### 2.2 核心几何约束原语数学定义
@@ -116,7 +118,7 @@ $$
 - **自由空间段（长度 $L$）**：$\mathbf{M}_{\text{free}}(L) = \begin{bmatrix} 1 & L \\ 0 & 1 \end{bmatrix}$，$q_{\text{out}} = q_{\text{in}} + L$；Gouy 相位累积 $\Delta \psi_k = \arctan\left(\frac{\text{Re}(q_{\text{out}})}{\text{Im}(q_{\text{out}})}\right) - \arctan\left(\frac{\text{Re}(q_{\text{in}})}{\text{Im}(q_{\text{in}})}\right)$。
 - **薄透镜 / 曲率反射镜（焦距 $f$，斜入射角 $\theta$）**：考虑斜入射像散修正
   $$f_t = f \cos\theta, \qquad f_s = \frac{f}{\cos\theta}, \qquad \mathbf{M}_{\text{lens}, k} = \begin{bmatrix} 1 & 0 \\ -1/f_k & 1 \end{bmatrix}$$
-- **圆形通光孔径截断（半径 $R_{\text{ap}}$）**：高斯基模在孔径处的功率透过率近似为 $T = 1 - \exp\left(-\frac{2 R_{\text{ap}}^2}{w_t w_s}\right)$，同时标记强截断预警（如 $R_{\text{ap}} < 1.5 w$ 提示将引发显著衍射旁瓣）。
+- **圆形孔径与光功率**：孔径透过率近似为 $T = 1 - \exp[-2R_{\mathrm{ap}}^2/(w_t w_s)]$。`propagate_gaussian_workbench` 从激光器 `power_mw` 出发，按分光比和孔径透过率递推；`before.power_mw` 和 `after.power_mw` 是名义光路的功率估计，不是功率计读数。
 
 ### 3.2 精细场分布级：PyTorch 可微带限角谱法（BL-ASM）
 
@@ -157,8 +159,11 @@ $$
      $$\hat{\phi} = \phi_{\text{wrap}} + \text{sg}\left(Q_b(\phi_{\text{wrap}}) - \phi_{\text{wrap}}\right), \qquad Q_b(\phi) = \frac{2\pi}{2^b}\text{round}\left(\frac{\phi \cdot 2^b}{2\pi}\right)$$
    - **像素间边缘电场串扰（Fringing Field Crosstalk）**：对量化相位施加高斯空间卷积核 $\phi_{\text{eff}} = G_{\sigma_{\text{px}}} * \hat{\phi}$，模拟邻近电极电场耦合导致的相位阶跃平滑。
    - **有限填充因子（Fill Factor $\eta_{\text{fill}}$）**：在 SLM 平面乘以 $\sqrt{\eta_{\text{fill}}}$ 有效反射振幅因子。
-2. **相机传感器（Camera）观测模型**：
-   - 计算光子通量 $I_{\text{clean}} = |U_{\text{cam}}|^2$，可选重采样至传感器像素网格，并支持泊松散粒噪声（Shot Noise）、高斯读出噪声（Readout Noise）与 12-bit/16-bit ADC 饱和截断。
+2. **相机辐射度学**：`twin.bench_twin.CameraSensorModel` 用于可微强度优化；`sim.camera_sim.simulate_camera_capture` 将光强变成带噪 ADU 帧。以曝光秒数 $t$、量子效率 $\eta$、光学密度 OD 和衰减前像元功率 $P_{\mathrm{pixel}}$（W）计算期望光电子数：
+
+   $$N_e = \frac{P_{\mathrm{pixel}}\,10^{-\mathrm{OD}}\,t}{hc/\lambda}\,\eta.$$
+
+   高斯模式用 `erf` 积分像元面积；衍射模式用采样辐照度乘有效像元面积。再加入暗电流、散粒噪声和读出噪声，施加满阱与 ADC 限幅。`measured.measured_power_mw` 和 `measured.measured_peak_irradiance_mw_per_mm2` 来自仿真 ADU 的反算，按配置的 OD 折算回衰减前；饱和、裁剪、欠采样或标定参数不准时不能当作真实读数。
 
 ### 4.3 闭环数控应用：像差补偿与相位多样性误差反演
 
@@ -179,7 +184,7 @@ $$
 1. **浅灰工程风双视图工作台（2D 原理图为主 + 3D 装配体为辅）**：
    - **2D 俯视原理图（`Schematic2DCanvas`）**：Canvas2D 渲染 25 mm / 25.4 mm 螺孔阵列 + SVG 矢量光学符号；支持空白处左键/右键拖拽平移、`F` 键居中适配视野、`W` 共轴连线（端口句柄沿方向外引 22 px 防重叠）、`D` 智能尺寸及双击原地改距、`M` 反射配合。
    - **3D 装配体视口（`OpticalBenchCanvas`）**：浅灰工作室光照与双曲面 Gaussian 包络，与 2D 共用同一构型。
-   - **底部分析抽屉（`AnalysisDrawer`）**：集成 `w(z)` 剖面（极值标注 + 悬浮十字准线读数）、元件端口指标表、台面最近 M6 螺孔 BOM 表、**Phase A 公差灵敏度**（Tornado 排行 + 蒙特卡洛靶面散点 + 2D $3\sigma$ 包络）与**相机成像模拟**（支持 `gaussian` / `diffraction` 引擎、`auto_roi`/`full_sensor`/`pixel_1to1`/`custom_fov`/`woi` 视场、2D ADU 热力图、1x/2x/4x 放大镜模态框及大帧二进制流拉取）。
+   - **底部分析抽屉（`AnalysisDrawer`）**：集成 `w(z)` 剖面（极值标注 + 悬浮十字准线读数）、元件端口指标表（含各节点光功率 `power_mw` 与透过率）、台面最近 M6 螺孔 BOM 表、**Phase A 公差灵敏度**（Tornado 排行 + 蒙特卡洛靶面散点 + 2D $3\sigma$ 包络）与**相机成像模拟**（支持 `gaussian` / `diffraction` 引擎、`exposure_ms` / `nd_od` / `QE` 标定辐射度学、`measured_power_mw` 实测功率反演、`auto_roi`/`full_sensor`/`pixel_1to1`/`custom_fov`/`woi` 视场、2D ADU 热力图、1x/2x/4x 放大镜模态框及大帧二进制流拉取）。
 2. **Lightroom 式非破坏性三阶段实验工作流（`design` → `align` → `live`）**：
    - `design`（设计态）编辑名义位姿 `node.pose` 与几何配合约束；进入 `align`（装调态）或 `live`（联机态）后自动冻结名义 CAD 几何，仅允许调整 `node.error_spec` 与 SLM/相机调控参数；
    - **四级物理分诊引擎（`optilab.twin.triage.analyze_alignment_triage`）**：自动识别孔径截光（$>2\%$）或超闪耀预算的 `human_must_adjust`（给出最灵敏上游旋钮建议）与 `slm_absorbable`（支持一键加载光栅+数字透镜补偿）。
@@ -193,3 +198,4 @@ $$
    - 提供服务端托管 60 步撤销栈、`.optilab_projects/*.optilab.json` 持久化、WebSocket 广播（`/api/v1/session/ws`）及标准 MCP JSON-RPC 2.0（`/api/v1/mcp`，含人工介入升级通知 `request_human_intervention`）。
 5. **后续演进边界**：
    - 偏振分光（`PBS` / Jones 矢量传输）与真实厂商硬件相机/SLM SDK 直连驱动（当前通过 HTTP `external_stream` 桥接）待后续按实验设备型号扩展。
+6. **工程交接**：见 [运行手册](HANDOFF.md)，包括启动、工程备份、REST/MCP 接口、相机标定与验证流程。
