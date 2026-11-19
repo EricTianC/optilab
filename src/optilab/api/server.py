@@ -20,6 +20,8 @@ from optilab.api.session import (
     build_assembly_from_dicts,
     compute_bom_items,
 )
+from optilab.cad.alignment import display_escaped_rays
+from optilab.cad.constraints import EscapedRay
 from optilab.sim.gaussian import propagate_gaussian_workbench
 
 app = FastAPI(title="OptiLab CAD & Collaborative Agent API", version=__version__)
@@ -297,12 +299,18 @@ def solve_cad(req: CADSolveRequest) -> dict[str, Any]:
         )
         report = assembly.solve_constraints(tol=req.tol, max_nfev=req.max_nfev)
         has_laser = any(n.kind == "laser" for n in assembly.nodes.values())
-        segments = assembly.trace_optical_axis(source_id=req.trace_source_id) if has_laser else []
+        escaped_rays: list[EscapedRay] = []
+        segments = (
+            assembly.trace_optical_axis(source_id=req.trace_source_id, escaped_rays=escaped_rays)
+            if has_laser
+            else []
+        )
     except (KeyError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {
         "report": report.to_dict(),
         "segments": [s.to_dict() for s in segments],
+        "escaped_rays": display_escaped_rays(escaped_rays, {}),
     }
 
 

@@ -182,7 +182,7 @@ $$
 在完成核心三闭环原型后，系统面向工业化桌面交互与人机/Agent 协同进一步演进为以下落地形态：
 
 1. **浅灰工程风双视图工作台（2D 原理图为主 + 3D 装配体为辅）**：
-   - **2D 俯视原理图（`Schematic2DCanvas`）**：Canvas2D 渲染 25 mm / 25.4 mm 螺孔阵列 + SVG 矢量光学符号；支持空白处左键/右键拖拽平移、`F` 键居中适配视野、`W` 共轴连线（端口句柄沿方向外引 22 px 防重叠）、`D` 智能尺寸及双击原地改距、`M` 反射配合。
+   - **2D 俯视原理图（`Schematic2DCanvas`）**：Canvas2D 渲染 25 mm / 25.4 mm 螺孔阵列 + SVG 矢量光学符号；支持空白处左键/右键拖拽平移、`F` 键居中适配视野（含未命中下游的琥珀色虚线逸出分支 `escaped_rays`）、`W` 共轴连线（端口句柄沿方向外引 22 px 防重叠）、`D` 智能尺寸及双击原地改距、`M` 反射配合，以及 `design` 阶段属性面板的分支感知目标对准（`DesignAlignmentPanel` / `POST /api/v1/session/align` / MCP `align_to_target`）。
    - **3D 装配体视口（`OpticalBenchCanvas`）**：浅灰工作室光照与双曲面 Gaussian 包络，与 2D 共用同一构型。
    - **底部分析抽屉（`AnalysisDrawer`）**：集成 `w(z)` 剖面（极值标注 + 悬浮十字准线读数）、元件端口指标表（含各节点光功率 `power_mw` 与透过率）、台面最近 M6 螺孔 BOM 表、**Phase A 公差灵敏度**（Tornado 排行 + 蒙特卡洛靶面散点 + 2D $3\sigma$ 包络）与**相机成像模拟**（支持 `gaussian` / `diffraction` 引擎、`exposure_ms` / `nd_od` / `QE` 标定辐射度学、`measured_power_mw` 实测功率反演、`auto_roi`/`full_sensor`/`pixel_1to1`/`custom_fov`/`woi` 视场、2D ADU 热力图、1x/2x/4x 放大镜模态框及大帧二进制流拉取）。
 2. **Lightroom 式非破坏性三阶段实验工作流（`design` → `align` → `live`）**：

@@ -1,9 +1,11 @@
 """Part 1: SolidWorks-style optical bench geometric constraints and solver."""
 
+from optilab.cad.alignment import display_escaped_rays, plan_alignment
 from optilab.cad.constraints import (
     AxialDistanceConstraint,
     CoaxialConstraint,
     ConstraintSolveReport,
+    EscapedRay,
     GeometricConstraint,
     InstrumentNode,
     MirrorReflectionConstraint,
@@ -24,6 +26,7 @@ __all__ = [
     "AxialDistanceConstraint",
     "CoaxialConstraint",
     "ConstraintSolveReport",
+    "EscapedRay",
     "GeometricConstraint",
     "InstrumentNode",
     "MirrorReflectionConstraint",
@@ -31,6 +34,7 @@ __all__ = [
     "OpticalPort",
     "OpticalSegment",
     "TablePlaneConstraint",
+    "display_escaped_rays",
     "make_aperture",
     "make_beamsplitter",
     "make_camera",
@@ -38,4 +42,5 @@ __all__ = [
     "make_mirror",
     "make_slm",
     "make_thin_lens",
+    "plan_alignment",
 ]

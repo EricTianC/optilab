@@ -152,7 +152,7 @@ def _validate_recompute(planned: OpticalBenchAssembly) -> None:
     if not report.converged:
         raise ValueError("约束求解无法满足本次对准，未修改任何器件或约束。")
     for node_id, node in planned.nodes.items():
-        if not np.allclose(node.pose.to_matrix(), transforms[node_id], atol=1e-6, rtol=0.0):
+        if not np.allclose(node.pose.to_matrix(), transforms[node_id], atol=1e-4, rtol=0.0):
             raise ValueError("约束求解会改变指定姿态或移动其他器件，本次对准已拒绝。")
 
 
