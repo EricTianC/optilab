@@ -5,7 +5,7 @@ export type ViewMode = "2d" | "3d" | "split";
 export type AnalysisTab = "profile" | "table" | "bom" | "tolerance" | "camera";
 export type ProjectTemplateId = "empty" | "laser_lens_camera" | "4f_folded";
 export type WorkflowStage = "design" | "align" | "live";
-export type HardwareMode = "twin_sim" | "virtual_rig" | "external_stream";
+export type HardwareMode = "twin_sim" | "virtual_rig" | "local_driver" | "external_stream";
 
 export interface SavedProjectSummaryDTO {
   project_id: string;
@@ -428,6 +428,25 @@ export interface HardwareStatusDTO {
   rig_seed: number;
   rig_configured: boolean;
   slm_phase_revision: number;
+  slm_corrections?: Record<
+    string,
+    {
+      label: string;
+      shape: [number, number];
+      v_2pi: number | null;
+    }
+  >;
+  local_drivers?: {
+    slms: Record<string, { driver_name: string; serial_number: string; resolution: [number, number]; is_open: boolean }>;
+    cameras: Record<string, { driver_name: string; serial_number: string; sensor_resolution: [number, number]; exposure_ms: number; has_dark_frame: boolean; is_open: boolean }>;
+  };
+  calibration?: {
+    slm_shape: [number, number];
+    camera_shape: [number, number];
+    wavelength_nm: number;
+    mapping_residual_px: number | null;
+    has_phase_correction: boolean;
+  } | null;
   external_cameras: Record<
     string,
     {
@@ -436,6 +455,10 @@ export interface HardwareStatusDTO {
       bit_depth: number;
       frame_seq: number;
       slm_phase_revision: number;
+      applied_slm_revision?: number | null;
+      is_synced_to_slm?: boolean;
+      frames_averaged?: number;
+      raw_peak_adu?: number | null;
       exposure_ms: number | null;
       updated_at: string;
     }

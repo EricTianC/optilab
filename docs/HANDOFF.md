@@ -41,10 +41,11 @@ npx vite --host 127.0.0.1 --port 5173
    - `human_must_adjust`：通光口径截光 $>2\%$ 或超出 SLM 安全 Nyquist 闪耀预算，给出灵敏度最高的上游旋钮调整建议（`mrad`/`mm`）。
    - `slm_absorbable`：`POST /api/v1/session/triage/compensate` 更新专用光栅图层；需要时加数字透镜图层。
    - `twin_absorbable`：由数字孪生记录静态偏置；`benign`：未触发调整建议。
-3. **`live`（实机联调与智能体闭环）**：名义几何继续冻结，支持三种数据/控制流模式（`HardwareBridgeManager`）：
+3. **`live`（实机联调与智能体闭环）**：名义几何继续冻结，支持四种数据/控制流模式（`HardwareBridgeManager`，详见 [设备抽象层与 Windows/Linux 实机接入指南](HARDWARE_ABSTRACTION_AND_WINDOWS_GUIDE.md)）：
    - `twin_sim`：基于当前会话 `error_spec` 仿真。
    - `virtual_rig`：内置隐藏真值 `rig_truth_offsets`，用于验证盲探针标定与靶面闭环优化。
-   - `external_stream`：外部相机脚本通过 `POST /api/v1/hardware/camera/{node_id}/push-frame` 推送 `uint16` base64 帧，外部 SLM 守护进程轮询 `GET /api/v1/hardware/slm/{node_id}/active-pattern` 与 `export.png` 上屏。
+   - `local_driver`：同进程挂载 `SLMHardwareAdapter` 与 `CameraHardwareAdapter`（支持 `slmsuite_hamamatsu`、`slmsuite_mindvision`、`Callable*` 回调包装或 `"module:factory"` 动态插件），原生支持同步 5 帧探针扫描、信号 ROI 安全自动曝光（`auto-expose`）与暗场扣除（`dark-frame`）。
+   - `external_stream`：跨进程/跨环境通过 `HardwareStreamWorker` 或外部脚本向 `POST /api/v1/hardware/camera/{node_id}/push-frame` 推送 `uint16` base64 帧（含 `applied_slm_revision`），并轮询 `GET /api/v1/hardware/slm/{node_id}/active-pattern?native=true`（或 `export.png` / `export.bmp`）上屏。
 
 `external_stream` 不提供同步触发；自动 5 帧探针扫描返回 HTTP 409。采集前确认已收到目标相机的帧；`slm_phase_revision` 是服务端记录的版本号，不代表设备已上屏或该帧已完成同步验证。
 
@@ -102,25 +103,30 @@ npx vite --host 127.0.0.1 --port 5173
 | **SLM 调控** | `GET /api/v1/session/slm/{node_id}/preview` | 合成 SLM 相位/振幅预览与量化电平 |
 | | `POST /api/v1/session/slm/{node_id}/set-phase` | 写入 2D 相位阵列 |
 | | `PUT /api/v1/session/slm/{node_id}/layers` | 替换 `phase_layers` 栈 |
-| | `GET /api/v1/session/slm/{node_id}/export.png` | 导出 1:1 8-bit 灰度 PNG |
-| **虚实桥接与闭环算子** | `GET /api/v1/hardware/status` | 查询硬件桥接模式、SLM 版本与外部帧状态 |
-| | `POST /api/v1/hardware/config` | 切换 `twin_sim` / `virtual_rig` / `external_stream` |
+| | `GET /api/v1/session/slm/{node_id}/export.png` & `export.bmp` | 导出 1:1 8-bit 灰度 PNG 或 BMP（自动叠加基底校正） |
+| **虚实桥接与闭环算子** | `GET /api/v1/hardware/status` | 查询硬件模式、本地驱动、基底校正、标定与外部帧同步状态 |
+| | `POST /api/v1/hardware/config` | 切换 `twin_sim` / `virtual_rig` / `local_driver` / `external_stream` |
+| | `POST /api/v1/hardware/slm/{node_id}/correction` | 加载或清除 SLM 背板基底校正（厂商 `.bmp`、二维弧度数组、`v_2pi`） |
+| | `POST /api/v1/hardware/camera/configure` | 配置 `local_driver` 相机曝光、增益、关闭自动曝光、ROI 与多帧平均 |
+| | `POST /api/v1/hardware/camera/auto-expose` | 离轴信号 ROI 安全自动曝光（忽略零级饱和，超限时抛 HTTP 409） |
+| | `POST /api/v1/hardware/camera/dark-frame` | 采集或清除当前曝光/增益下的多帧平均暗场 |
+| | `POST /api/v1/hardware/calibration/load-npz` | 加载 `setup.npz` 标定档案（`M`、`b`、`phase_correction`、波长与像元间距） |
 | | `GET /api/v1/hardware/capture` | 从当前硬件源采集标准化相机帧 |
-| | `GET /api/v1/hardware/slm/{node_id}/active-pattern` | 获取最新 SLM 量化图元与版本号 |
-| | `POST /api/v1/hardware/camera/{node_id}/push-frame` | 推送外部相机 base64 `<u2` 原始帧 |
+| | `GET /api/v1/hardware/slm/{node_id}/active-pattern` | 获取最新 SLM 量化图元与版本号（`?native=true` 返回原生分辨率 `quantized_u8_b64`） |
+| | `POST /api/v1/hardware/camera/{node_id}/push-frame` | 推送外部相机 base64 `<u2` 原始帧及 `applied_slm_revision` 等统计 |
 | | `POST /api/v1/session/calibrate-probes` | 5 帧 SLM-Cam 探针扫描并反演 `error_spec` |
 | | `POST /api/v1/session/synthesize-target` | 基于在位位形优化 SLM 目标波前（`diffraction_limited_spot` / `spot_array` / `top_hat` / `vortex_ring`） |
 | | `POST /api/v1/session/escalation` & `DELETE /api/v1/session/escalation` | 发布 / 解除 UI 人工介入告警横幅 |
 | **Agent MCP** | `POST /api/v1/mcp` | JSON-RPC 2.0（`initialize`、`tools/list`、`tools/call`） |
 
-相机参数由 `PATCH /api/v1/session/nodes/{node_id}` 的 `params` 更新。推帧请求包含 `width`、`height`、`bit_depth`、`adu_u16_b64`（行优先、无头、小端 `uint16`），可选 `exposure_ms`；解码长度必须等于 `width × height × 2`。以 `hardware/status` 的 `frame_seq` 确认服务端接收。相机二进制原帧可通过返回的 `raw_url` 下载；PNG 是 8-bit 灰度预览。
+相机参数由 `PATCH /api/v1/session/nodes/{node_id}` 的 `params` 更新。推帧请求包含 `width`、`height`、`bit_depth`、`adu_u16_b64`（行优先、无头、小端 `uint16`），可选 `exposure_ms`、`applied_slm_revision`、`frames_averaged`、`raw_peak_adu`、`temporal_noise_std`；解码长度必须等于 `width × height × 2`。以 `hardware/status` 的 `frame_seq` 与 `is_synced_to_slm` 确认服务端接收与版本对齐。相机二进制原帧可通过返回的 `raw_url` 下载；PNG 是 8-bit 灰度预览。
 
-### 3.2 MCP 工具清单（共 30 个）
+### 3.2 MCP 工具清单（共 35 个）
 - **状态与工程**：`list_component_registry`、`get_bench_state`、`list_projects`、`create_new_project`、`rename_project`、`open_project`、`set_workflow_stage`、`undo`、`redo`
 - **CAD 建模**：`add_component`、`patch_component`、`remove_component`、`align_to_target`、`add_constraint`、`patch_constraint`、`remove_constraint`
 - **仿真与相机**：`evaluate_beam_merit`、`analyze_tolerance`、`simulate_camera_frame`
 - **SLM 控制**：`slm_get_preview`、`slm_set_phase`、`slm_set_layers`
-- **分诊与实机闭环**：`get_alignment_triage`、`apply_slm_alignment_compensation`、`configure_hardware_bridge`、`capture_hardware_frame`、`calibrate_as_built_from_probes`、`synthesize_slm_for_target`、`request_human_intervention`、`clear_human_intervention`
+- **分诊与实机闭环**：`get_alignment_triage`、`apply_slm_alignment_compensation`、`configure_hardware_bridge`、`set_slm_hardware_correction`、`configure_hardware_camera`、`auto_expose_hardware_camera`、`capture_hardware_dark_frame`、`load_hardware_calibration_npz`、`capture_hardware_frame`、`calibrate_as_built_from_probes`、`synthesize_slm_for_target`、`request_human_intervention`、`clear_human_intervention`
 
 只读检查（不修改当前工程）：
 

@@ -159,9 +159,13 @@ class TriageCompensateRequest(BaseModel):
 
 
 class HardwareConfigRequest(BaseModel):
-    mode: Literal["twin_sim", "virtual_rig", "external_stream"]
+    mode: Literal["twin_sim", "virtual_rig", "local_driver", "external_stream"]
     rig_seed: int = 2026
     rig_truth_offsets: dict[str, dict[str, float]] | None = None
+    slm_driver_spec: str | None = None
+    camera_driver_spec: str | None = None
+    slm_driver_kwargs: dict[str, Any] | None = None
+    camera_driver_kwargs: dict[str, Any] | None = None
 
 
 class ExternalFramePushRequest(BaseModel):
@@ -170,6 +174,57 @@ class ExternalFramePushRequest(BaseModel):
     bit_depth: int = 8
     adu_u16_b64: str
     exposure_ms: float | None = None
+    applied_slm_revision: int | None = None
+    frames_averaged: int = 1
+    raw_peak_adu: int | None = None
+    temporal_noise_std: float | None = None
+    analog_gain: float | None = None
+    roi_px: list[int] | None = None
+    dark_subtracted: bool = False
+
+
+class SLMHardwareCorrectionRequest(BaseModel):
+    bmp_path: str | None = None
+    bmp_b64: str | None = None
+    phase_rad: list[list[float]] | None = None
+    v_2pi: int | None = None
+    label: str | None = None
+    clear: bool = False
+
+
+class HardwareCameraConfigRequest(BaseModel):
+    node_id: str | None = None
+    exposure_ms: float | None = None
+    analog_gain: float | None = None
+    digital_gain: float | None = None
+    auto_exposure: bool | None = False
+    gamma: float | None = None
+    roi_px: list[int] | None = None
+    clear_roi: bool = False
+    frames_to_average: int | None = None
+
+
+class HardwareCameraAutoExposeRequest(BaseModel):
+    node_id: str | None = None
+    roi_px: list[int] | None = None
+    target_min_fraction: float = 0.10
+    target_max_fraction: float = 0.65
+    initial_ms: float | None = None
+    min_ms: float = 0.001
+    max_ms: float = 100.0
+    frames: int = 2
+
+
+class HardwareCameraDarkFrameRequest(BaseModel):
+    node_id: str | None = None
+    frames: int = 5
+    clear: bool = False
+
+
+class LoadCalibrationNpzRequest(BaseModel):
+    path: str
+    slm_node_id: str | None = None
+    sync_project_params: bool = False
 
 
 class CalibrateProbesRequest(BaseModel):
@@ -718,6 +773,22 @@ def session_slm_export_png(
     )
 
 
+@app.get("/api/v1/session/slm/{node_id}/export.bmp")
+def session_slm_export_bmp(
+    node_id: str, width: int | None = None, height: int | None = None
+) -> Response:
+    try:
+        bmp_bytes = session.export_slm_bmp(node_id, width=width, height=height)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return Response(
+        content=bmp_bytes,
+        media_type="image/bmp",
+        headers={"Content-Disposition": f'attachment; filename="{node_id}.bmp"'},
+    )
+
 
 @app.get("/api/v1/hardware/status")
 def hardware_status() -> dict[str, Any]:
@@ -731,9 +802,15 @@ async def hardware_config(req: HardwareConfigRequest) -> dict[str, Any]:
             mode=req.mode,
             rig_seed=req.rig_seed,
             rig_truth_offsets=req.rig_truth_offsets,
+            slm_driver_spec=req.slm_driver_spec,
+            camera_driver_spec=req.camera_driver_spec,
+            slm_driver_kwargs=req.slm_driver_kwargs,
+            camera_driver_kwargs=req.camera_driver_kwargs,
         )
-    except ValueError as exc:
+    except (ValueError, ImportError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     await ws_hub.broadcast(snap)
     return snap
 
@@ -783,13 +860,117 @@ def hardware_capture(
 
 
 @app.get("/api/v1/hardware/slm/{node_id}/active-pattern")
-def hardware_slm_active_pattern(node_id: str, nx: int = 128, ny: int = 128) -> dict[str, Any]:
+def hardware_slm_active_pattern(
+    node_id: str,
+    nx: int = 128,
+    ny: int = 128,
+    native: bool = False,
+) -> dict[str, Any]:
     try:
-        return session.get_active_slm_pattern(node_id, nx=nx, ny=ny)
+        return session.get_active_slm_pattern(node_id, nx=nx, ny=ny, native=native)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/v1/hardware/slm/{node_id}/correction")
+async def hardware_slm_set_correction(node_id: str, req: SLMHardwareCorrectionRequest) -> dict[str, Any]:
+    try:
+        snap = session.set_slm_hardware_correction(
+            node_id,
+            bmp_path=req.bmp_path,
+            bmp_b64=req.bmp_b64,
+            phase_rad=req.phase_rad,
+            v_2pi=req.v_2pi,
+            label=req.label,
+            clear=req.clear,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (ValueError, OSError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    await ws_hub.broadcast(snap)
+    return snap
+
+
+@app.post("/api/v1/hardware/camera/configure")
+async def hardware_camera_configure(req: HardwareCameraConfigRequest) -> dict[str, Any]:
+    try:
+        res = session.configure_hardware_camera(
+            node_id=req.node_id,
+            exposure_ms=req.exposure_ms,
+            analog_gain=req.analog_gain,
+            digital_gain=req.digital_gain,
+            auto_exposure=req.auto_exposure,
+            gamma=req.gamma,
+            roi_px=req.roi_px,
+            clear_roi=req.clear_roi,
+            frames_to_average=req.frames_to_average,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if res.get("snapshot"):
+        await ws_hub.broadcast(res["snapshot"])
+    return res
+
+
+@app.post("/api/v1/hardware/camera/auto-expose")
+async def hardware_camera_auto_expose(req: HardwareCameraAutoExposeRequest) -> dict[str, Any]:
+    try:
+        res = session.auto_expose_hardware_camera(
+            node_id=req.node_id,
+            roi_px=req.roi_px,
+            target_min_fraction=req.target_min_fraction,
+            target_max_fraction=req.target_max_fraction,
+            initial_ms=req.initial_ms,
+            min_ms=req.min_ms,
+            max_ms=req.max_ms,
+            frames=req.frames,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if res.get("snapshot"):
+        await ws_hub.broadcast(res["snapshot"])
+    return res
+
+
+@app.post("/api/v1/hardware/camera/dark-frame")
+async def hardware_camera_dark_frame(req: HardwareCameraDarkFrameRequest) -> dict[str, Any]:
+    try:
+        res = session.capture_hardware_dark_frame(
+            node_id=req.node_id,
+            frames=req.frames,
+            clear=req.clear,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if res.get("snapshot"):
+        await ws_hub.broadcast(res["snapshot"])
+    return res
+
+
+@app.post("/api/v1/hardware/calibration/load-npz")
+async def hardware_load_calibration_npz(req: LoadCalibrationNpzRequest) -> dict[str, Any]:
+    try:
+        res = session.load_hardware_calibration_npz(
+            path=req.path,
+            slm_node_id=req.slm_node_id,
+            sync_project_params=req.sync_project_params,
+        )
+    except (KeyError, FileNotFoundError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (ValueError, OSError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if res.get("snapshot"):
+        await ws_hub.broadcast(res["snapshot"])
+    return res
 
 
 @app.post("/api/v1/hardware/camera/{node_id}/push-frame")
@@ -813,6 +994,13 @@ async def hardware_camera_push_frame(node_id: str, req: ExternalFramePushRequest
             adu_u16=arr,
             bit_depth=req.bit_depth,
             exposure_ms=req.exposure_ms,
+            applied_slm_revision=req.applied_slm_revision,
+            frames_averaged=req.frames_averaged,
+            raw_peak_adu=req.raw_peak_adu,
+            temporal_noise_std=req.temporal_noise_std,
+            analog_gain=req.analog_gain,
+            roi_px=req.roi_px,
+            dark_subtracted=req.dark_subtracted,
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -1171,16 +1359,57 @@ MCP_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "configure_hardware_bridge",
-        "description": "Configure live hardware stream mode: 'twin_sim', 'virtual_rig' (hidden ground-truth offsets), or 'external_stream' (HTTP camera frames).",
+        "description": "Configure live hardware stream mode: 'twin_sim', 'virtual_rig' (hidden ground-truth offsets), 'local_driver' (in-process SLM/Camera hardware adapters), or 'external_stream' (HTTP camera frames).",
         "inputSchema": {
             "type": "object",
             "required": ["mode"],
             "properties": {
-                "mode": {"type": "string", "enum": ["twin_sim", "virtual_rig", "external_stream"]},
+                "mode": {"type": "string", "enum": ["twin_sim", "virtual_rig", "local_driver", "external_stream"]},
                 "rig_seed": {"type": "integer"},
                 "rig_truth_offsets": {"type": "object"},
+                "slm_driver_spec": {"type": "string"},
+                "camera_driver_spec": {"type": "string"},
+                "slm_driver_kwargs": {"type": "object"},
+                "camera_driver_kwargs": {"type": "object"},
             },
         },
+    },
+    {
+        "name": "set_slm_hardware_correction",
+        "description": "Load or clear an SLM static base phase correction map (from vendor 8-bit grayscale BMP, 2D radians array, or v_2pi LUT calibration).",
+        "inputSchema": {
+            "type": "object",
+            "required": ["node_id"],
+            "properties": {
+                "node_id": {"type": "string"},
+                "bmp_path": {"type": "string"},
+                "bmp_b64": {"type": "string"},
+                "phase_rad": {"type": "array"},
+                "v_2pi": {"type": "integer"},
+                "label": {"type": "string"},
+                "clear": {"type": "boolean"},
+            },
+        },
+    },
+    {
+        "name": "configure_hardware_camera",
+        "description": "Configure in-process local_driver camera exposure_ms, analog_gain, digital_gain, auto_exposure=False, ROI (x0,y0,w,h), and frames_to_average.",
+        "inputSchema": HardwareCameraConfigRequest.model_json_schema(),
+    },
+    {
+        "name": "auto_expose_hardware_camera",
+        "description": "Run ROI-aware safe auto-exposure on the active local_driver camera (ignoring off-ROI zero-order saturation and raising SaturationError if physical ND attenuation is needed).",
+        "inputSchema": HardwareCameraAutoExposeRequest.model_json_schema(),
+    },
+    {
+        "name": "capture_hardware_dark_frame",
+        "description": "Capture or clear a dark reference frame on the active local_driver camera at the current exposure and gain.",
+        "inputSchema": HardwareCameraDarkFrameRequest.model_json_schema(),
+    },
+    {
+        "name": "load_hardware_calibration_npz",
+        "description": "Load a setup.npz SLM-Camera Fourier & wavefront calibration archive (M, b, phase_correction, wavelength, pitches).",
+        "inputSchema": LoadCalibrationNpzRequest.model_json_schema(),
     },
     {
         "name": "capture_hardware_frame",
@@ -1406,6 +1635,41 @@ async def mcp_endpoint(req: MCPRequest) -> dict[str, Any]:
                 mode=args["mode"],
                 rig_seed=int(args.get("rig_seed", 2026)),
                 rig_truth_offsets=args.get("rig_truth_offsets"),
+                slm_driver_spec=args.get("slm_driver_spec"),
+                camera_driver_spec=args.get("camera_driver_spec"),
+                slm_driver_kwargs=args.get("slm_driver_kwargs"),
+                camera_driver_kwargs=args.get("camera_driver_kwargs"),
+            )
+            mutated = True
+        elif tool_name == "set_slm_hardware_correction":
+            data = session.set_slm_hardware_correction(
+                node_id=args["node_id"],
+                bmp_path=args.get("bmp_path"),
+                bmp_b64=args.get("bmp_b64"),
+                phase_rad=args.get("phase_rad"),
+                v_2pi=args.get("v_2pi"),
+                label=args.get("label"),
+                clear=bool(args.get("clear", False)),
+            )
+            mutated = True
+        elif tool_name == "configure_hardware_camera":
+            data = session.configure_hardware_camera(
+                **HardwareCameraConfigRequest.model_validate(args).model_dump()
+            )
+            mutated = True
+        elif tool_name == "auto_expose_hardware_camera":
+            data = session.auto_expose_hardware_camera(
+                **HardwareCameraAutoExposeRequest.model_validate(args).model_dump()
+            )
+            mutated = True
+        elif tool_name == "capture_hardware_dark_frame":
+            data = session.capture_hardware_dark_frame(
+                **HardwareCameraDarkFrameRequest.model_validate(args).model_dump()
+            )
+            mutated = True
+        elif tool_name == "load_hardware_calibration_npz":
+            data = session.load_hardware_calibration_npz(
+                **LoadCalibrationNpzRequest.model_validate(args).model_dump()
             )
             mutated = True
         elif tool_name == "capture_hardware_frame":

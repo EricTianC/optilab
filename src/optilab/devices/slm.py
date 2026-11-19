@@ -10,6 +10,8 @@ import uuid
 import zlib
 import numpy as np
 
+from optilab.devices.contracts import decode_grayscale_bmp, encode_grayscale_bmp
+
 
 SLMGeometryMode = Literal["transmissive", "reflective"]
 SLMModulationMode = Literal["phase", "amplitude"]
@@ -108,9 +110,13 @@ def synthesize_slm_pattern(
     wavelength_nm: float = 632.8,
     bit_depth: int = 8,
     max_phase_rad: float = 2.0 * math.pi,
+    v_2pi: int | None = None,
+    base_correction_rad: np.ndarray | None = None,
     modulation_mode: SLMModulationMode = "phase",
     geometry_mode: SLMGeometryMode = "transmissive",
     incidence_angle_rad: float = 0.0,
+    include_arrays: bool = True,
+    return_numpy: bool = False,
 ) -> dict[str, Any]:
     """Synthesize continuous PhaseLayer stack into wrapped phase/amplitude & hardware gray levels."""
     pitch_mm = max(pixel_pitch_um, 0.5) * 1e-3
@@ -123,6 +129,11 @@ def synthesize_slm_pattern(
     X, Y = np.meshgrid(xs, ys, indexing="xy")
 
     total_field = np.zeros((ny, nx), dtype=np.float64)
+    if base_correction_rad is not None:
+        corr = np.asarray(base_correction_rad, dtype=np.float64)
+        if corr.ndim == 2 and corr.size > 0:
+            total_field += _resize_2d_bilinear(corr, ny, nx)
+
     effective_tx_mrad = 0.0
     effective_ty_mrad = 0.0
     effective_diopter = 0.0  # 1/f_eff in mm^-1
@@ -154,13 +165,17 @@ def synthesize_slm_pattern(
             total_field += _evaluate_zernike_map(X, Y, coeffs, r_mm)
         elif kind == "custom":
             raw_grid = p.get("phase_grid")
-            if isinstance(raw_grid, list) and len(raw_grid) > 0:
+            if isinstance(raw_grid, np.ndarray):
+                if raw_grid.ndim == 2 and raw_grid.size > 0:
+                    total_field += _resize_2d_bilinear(raw_grid.astype(np.float64, copy=False), ny, nx)
+            elif isinstance(raw_grid, list) and len(raw_grid) > 0:
                 arr = np.asarray(raw_grid, dtype=np.float64)
                 if arr.ndim == 2 and arr.size > 0:
                     total_field += _resize_2d_bilinear(arr, ny, nx)
 
     b = max(2, min(16, int(round(bit_depth))))
     max_level = (1 << b) - 1
+    eff_v2pi = min(int(v_2pi), max_level) if (v_2pi is not None and v_2pi > 0) else max_level
 
     if modulation_mode == "amplitude":
         # Map scalar field smoothly to [0, 1] transmittance/reflectance via 0.5*(1+cos) or clamp
@@ -171,10 +186,10 @@ def synthesize_slm_pattern(
         span = max(float(max_phase_rad), 1e-4)
         wrapped = np.mod(total_field, 2.0 * math.pi)
         scaled = np.clip(wrapped / span, 0.0, 1.0)
-        quantized = np.clip(np.round(scaled * max_level), 0, max_level).astype(np.int32)
+        quantized = np.clip(np.round(scaled * eff_v2pi), 0, max_level).astype(np.int32)
 
     mid_row = ny // 2
-    return {
+    out: dict[str, Any] = {
         "nx": nx,
         "ny": ny,
         "pixel_pitch_um": float(pixel_pitch_um),
@@ -182,19 +197,26 @@ def synthesize_slm_pattern(
         "fov_y_mm": round(ny * pitch_mm, 4),
         "bit_depth": b,
         "max_level": max_level,
+        "v_2pi": eff_v2pi,
         "max_phase_rad": float(max_phase_rad),
+        "has_base_correction": base_correction_rad is not None,
         "modulation_mode": modulation_mode,
         "geometry_mode": geometry_mode,
         "effective_tilt_mrad": [round(effective_tx_mrad, 4), round(effective_ty_mrad, 4)],
         "effective_focal_mm": None if abs(effective_diopter) < 1e-9 else round(1.0 / effective_diopter, 3),
-        "wrapped_rad": np.round(wrapped, 4).tolist(),
-        "quantized_levels": quantized.tolist(),
+        "wrapped_rad": np.round(wrapped, 4).tolist() if include_arrays else None,
+        "quantized_levels": quantized.tolist() if include_arrays else None,
         "slice_x": {
             "coords_mm": np.round(xs, 4).tolist(),
             "wrapped_rad": np.round(wrapped[mid_row, :], 4).tolist(),
             "unwrapped_rad": np.round(total_field[mid_row, :], 4).tolist(),
         },
     }
+    if return_numpy:
+        out["_unwrapped_rad"] = total_field
+        out["_wrapped_rad"] = wrapped
+        out["_quantized_levels"] = quantized
+    return out
 
 
 def encode_grayscale_png(levels: np.ndarray, bit_depth: int = 8) -> bytes:
@@ -301,7 +323,16 @@ class SLMDevice:
     def set_layers(self, layers: list[dict[str, Any]]) -> None:
         self._commit_layers(copy.deepcopy(layers), f"slm.set_layers:{self.node_id}")
 
-    def synthesize(self, nx: int = 128, ny: int = 128) -> dict[str, Any]:
+    def synthesize(
+        self,
+        nx: int = 128,
+        ny: int = 128,
+        *,
+        base_correction_rad: np.ndarray | None = None,
+        v_2pi: int | None = None,
+        include_arrays: bool = True,
+        return_numpy: bool = False,
+    ) -> dict[str, Any]:
         node = self._get_node()
         p = node.get("params", {})
         return synthesize_slm_pattern(
@@ -312,19 +343,64 @@ class SLMDevice:
             wavelength_nm=self._get_wavelength(),
             bit_depth=int(round(float(p.get("bit_depth", 8.0)))),
             max_phase_rad=float(p.get("max_phase_rad", 2.0 * math.pi)),
+            v_2pi=v_2pi,
+            base_correction_rad=base_correction_rad,
             modulation_mode=self.modulation_mode,
             geometry_mode=self.geometry_mode,
+            include_arrays=include_arrays,
+            return_numpy=return_numpy,
         )
 
-    def export_png(self, width: int | None = None, height: int | None = None) -> bytes:
+    def export_png(
+        self,
+        width: int | None = None,
+        height: int | None = None,
+        *,
+        base_correction_rad: np.ndarray | None = None,
+        v_2pi: int | None = None,
+    ) -> bytes:
         node = self._get_node()
         p = node.get("params", {})
         nx = int(width or round(float(p.get("res_x", 512))))
         ny = int(height or round(float(p.get("res_y", 512))))
-        nx = max(32, min(2048, nx))
-        ny = max(32, min(2048, ny))
-        synth = self.synthesize(nx=nx, ny=ny)
+        nx = max(32, min(4096, nx))
+        ny = max(32, min(4096, ny))
+        synth = self.synthesize(
+            nx=nx,
+            ny=ny,
+            base_correction_rad=base_correction_rad,
+            v_2pi=v_2pi,
+            include_arrays=False,
+            return_numpy=True,
+        )
         return encode_grayscale_png(
-            np.asarray(synth["quantized_levels"], dtype=np.int32),
+            np.asarray(synth["_quantized_levels"], dtype=np.int32),
+            bit_depth=synth["bit_depth"],
+        )
+
+    def export_bmp(
+        self,
+        width: int | None = None,
+        height: int | None = None,
+        *,
+        base_correction_rad: np.ndarray | None = None,
+        v_2pi: int | None = None,
+    ) -> bytes:
+        node = self._get_node()
+        p = node.get("params", {})
+        nx = int(width or round(float(p.get("res_x", 512))))
+        ny = int(height or round(float(p.get("res_y", 512))))
+        nx = max(32, min(4096, nx))
+        ny = max(32, min(4096, ny))
+        synth = self.synthesize(
+            nx=nx,
+            ny=ny,
+            base_correction_rad=base_correction_rad,
+            v_2pi=v_2pi,
+            include_arrays=False,
+            return_numpy=True,
+        )
+        return encode_grayscale_bmp(
+            np.asarray(synth["_quantized_levels"], dtype=np.int32),
             bit_depth=synth["bit_depth"],
         )

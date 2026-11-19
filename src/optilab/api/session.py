@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import copy
 from datetime import datetime, timezone
 import json
@@ -650,6 +651,8 @@ class SharedProjectSession:
                 wavelength_nm=wavelength_nm,
                 bit_depth=int(round(float(p.get("bit_depth", 8.0)))),
                 max_phase_rad=float(p.get("max_phase_rad", 2.0 * math.pi)),
+                v_2pi=self._hardware.get_slm_v_2pi(nid),
+                base_correction_rad=self._hardware.get_slm_base_correction(nid),
                 modulation_mode=n.get("modulation_mode", "phase"),
                 geometry_mode=n.get("geometry_mode", "transmissive"),
                 incidence_angle_rad=inc_by_node.get(nid, 0.0),
@@ -1423,11 +1426,30 @@ class SharedProjectSession:
 
     def synthesize_slm_preview(self, node_id: str, nx: int = 128, ny: int = 128) -> dict[str, Any]:
         slm = self.get_slm(node_id)
-        return slm.synthesize(nx=nx, ny=ny)
+        return slm.synthesize(
+            nx=nx,
+            ny=ny,
+            base_correction_rad=self._hardware.get_slm_base_correction(node_id),
+            v_2pi=self._hardware.get_slm_v_2pi(node_id),
+        )
 
     def export_slm_png(self, node_id: str, width: int | None = None, height: int | None = None) -> bytes:
         slm = self.get_slm(node_id)
-        return slm.export_png(width=width, height=height)
+        return slm.export_png(
+            width=width,
+            height=height,
+            base_correction_rad=self._hardware.get_slm_base_correction(node_id),
+            v_2pi=self._hardware.get_slm_v_2pi(node_id),
+        )
+
+    def export_slm_bmp(self, node_id: str, width: int | None = None, height: int | None = None) -> bytes:
+        slm = self.get_slm(node_id)
+        return slm.export_bmp(
+            width=width,
+            height=height,
+            base_correction_rad=self._hardware.get_slm_base_correction(node_id),
+            v_2pi=self._hardware.get_slm_v_2pi(node_id),
+        )
 
     def get_hardware_status(self) -> dict[str, Any]:
         with self._lock:
@@ -1438,6 +1460,10 @@ class SharedProjectSession:
         mode: HardwareMode,
         rig_seed: int = 2026,
         rig_truth_offsets: dict[str, dict[str, float]] | None = None,
+        slm_driver_spec: str | None = None,
+        camera_driver_spec: str | None = None,
+        slm_driver_kwargs: dict[str, Any] | None = None,
+        camera_driver_kwargs: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             assembly, _ = _solve_or_freeze_assembly(self._project)
@@ -1446,6 +1472,10 @@ class SharedProjectSession:
                 rig_seed=rig_seed,
                 rig_truth_offsets=rig_truth_offsets,
                 assembly=assembly,
+                slm_driver_spec=slm_driver_spec,
+                camera_driver_spec=camera_driver_spec,
+                slm_driver_kwargs=slm_driver_kwargs,
+                camera_driver_kwargs=camera_driver_kwargs,
             )
             self._revision += 1
             self._last_action = f"hardware_config:{mode}"
@@ -1457,6 +1487,13 @@ class SharedProjectSession:
         adu_u16: np.ndarray,
         bit_depth: int = 8,
         exposure_ms: float | None = None,
+        applied_slm_revision: int | None = None,
+        frames_averaged: int = 1,
+        raw_peak_adu: int | None = None,
+        temporal_noise_std: float | None = None,
+        analog_gain: float | None = None,
+        roi_px: tuple[int, int, int, int] | list[int] | None = None,
+        dark_subtracted: bool = False,
     ) -> dict[str, Any]:
         with self._lock:
             node = next((n for n in self._project["nodes"] if n["id"] == camera_node_id), None)
@@ -1467,10 +1504,220 @@ class SharedProjectSession:
                 adu_u16,
                 bit_depth=bit_depth,
                 exposure_ms=exposure_ms,
+                applied_slm_revision=applied_slm_revision,
+                frames_averaged=frames_averaged,
+                raw_peak_adu=raw_peak_adu,
+                temporal_noise_std=temporal_noise_std,
+                analog_gain=analog_gain,
+                roi_px=roi_px,
+                dark_subtracted=dark_subtracted,
             )
             self._revision += 1
             self._last_action = f"push_external_frame:{camera_node_id}"
             return self._snapshot_locked()
+
+    def set_slm_hardware_correction(
+        self,
+        node_id: str,
+        *,
+        bmp_path: str | None = None,
+        bmp_b64: str | None = None,
+        phase_rad: list[list[float]] | np.ndarray | None = None,
+        v_2pi: int | None = None,
+        label: str | None = None,
+        clear: bool = False,
+    ) -> dict[str, Any]:
+        with self._lock:
+            node = next((n for n in self._project["nodes"] if n["id"] == node_id), None)
+            if node is None:
+                raise KeyError(f"Unknown SLM node_id '{node_id}'.")
+            if node["kind"] != "slm":
+                raise ValueError(f"Node '{node_id}' is not an SLM.")
+
+            if clear:
+                self._hardware.set_slm_base_correction(node_id, None, v_2pi=v_2pi)
+            elif bmp_path is not None:
+                self._hardware.load_slm_vendor_correction_bmp(
+                    node_id,
+                    bmp_path,
+                    v_2pi=int(v_2pi or 255),
+                    label=label,
+                )
+            elif bmp_b64 is not None:
+                raw = base64.b64decode(bmp_b64, validate=True)
+                self._hardware.load_slm_vendor_correction_bmp(
+                    node_id,
+                    raw,
+                    v_2pi=int(v_2pi or 255),
+                    label=label or "uploaded_vendor_bmp",
+                )
+            elif phase_rad is not None:
+                self._hardware.set_slm_base_correction(
+                    node_id,
+                    np.asarray(phase_rad, dtype=np.float64),
+                    label=label or "custom_phase_correction",
+                    v_2pi=v_2pi,
+                )
+            elif v_2pi is not None:
+                curr = self._hardware.get_slm_base_correction(node_id)
+                self._hardware.set_slm_base_correction(
+                    node_id,
+                    curr,
+                    label=label or "v_2pi_update",
+                    v_2pi=v_2pi,
+                )
+            else:
+                raise ValueError("Provide bmp_path, bmp_b64, phase_rad, v_2pi, or clear=True.")
+
+            self._recompute_locked()
+            self._revision += 1
+            self._last_action = f"slm_hardware_correction:{node_id}"
+            return self._snapshot_locked()
+
+    def configure_hardware_camera(
+        self,
+        node_id: str | None = None,
+        *,
+        exposure_ms: float | None = None,
+        analog_gain: float | None = None,
+        digital_gain: float | None = None,
+        auto_exposure: bool | None = False,
+        gamma: float | None = None,
+        roi_px: tuple[int, int, int, int] | list[int] | None = None,
+        clear_roi: bool = False,
+        frames_to_average: int | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            cam_ad = self._hardware.get_camera_adapter(node_id)
+            if cam_ad is None:
+                raise RuntimeError("No local camera driver attached; switch hardware mode to 'local_driver' first.")
+            roi_tuple = (
+                (int(roi_px[0]), int(roi_px[1]), int(roi_px[2]), int(roi_px[3]))
+                if roi_px is not None and len(roi_px) == 4
+                else None
+            )
+            info = cam_ad.configure(
+                exposure_ms=exposure_ms,
+                analog_gain=analog_gain,
+                digital_gain=digital_gain,
+                auto_exposure=auto_exposure,
+                gamma=gamma,
+                roi_px=roi_tuple,
+                clear_roi=clear_roi,
+                frames_to_average=frames_to_average,
+            )
+            self._revision += 1
+            self._last_action = "configure_hardware_camera"
+            return {"camera_info": info.to_dict(), "snapshot": self._snapshot_locked()}
+
+    def auto_expose_hardware_camera(
+        self,
+        node_id: str | None = None,
+        *,
+        roi_px: tuple[int, int, int, int] | list[int] | None = None,
+        target_min_fraction: float = 0.10,
+        target_max_fraction: float = 0.65,
+        initial_ms: float | None = None,
+        min_ms: float = 0.001,
+        max_ms: float = 100.0,
+        frames: int = 2,
+    ) -> dict[str, Any]:
+        with self._lock:
+            cam_ad = self._hardware.get_camera_adapter(node_id)
+            if cam_ad is None:
+                raise RuntimeError("No local camera driver attached; switch hardware mode to 'local_driver' first.")
+            roi_tuple = (
+                (int(roi_px[0]), int(roi_px[1]), int(roi_px[2]), int(roi_px[3]))
+                if roi_px is not None and len(roi_px) == 4
+                else None
+            )
+            assembly, _ = _solve_or_freeze_assembly(self._project)
+            self._hardware._sync_local_slm_to_assembly(assembly)
+            res = cam_ad.auto_expose_roi(
+                roi_px=roi_tuple,
+                target_fraction=(float(target_min_fraction), float(target_max_fraction)),
+                initial_ms=initial_ms,
+                min_ms=float(min_ms),
+                max_ms=float(max_ms),
+                frames=int(frames),
+            )
+            self._revision += 1
+            self._last_action = "auto_expose_hardware_camera"
+            res["snapshot"] = self._snapshot_locked()
+            return res
+
+    def capture_hardware_dark_frame(
+        self,
+        node_id: str | None = None,
+        *,
+        frames: int = 5,
+        clear: bool = False,
+    ) -> dict[str, Any]:
+        with self._lock:
+            cam_ad = self._hardware.get_camera_adapter(node_id)
+            if cam_ad is None:
+                raise RuntimeError("No local camera driver attached; switch hardware mode to 'local_driver' first.")
+            if clear:
+                cam_ad.clear_dark_frame()
+                self._revision += 1
+                self._last_action = "clear_hardware_dark_frame"
+                return {"has_dark_frame": False, "snapshot": self._snapshot_locked()}
+            dark = cam_ad.capture_dark_frame(frames=frames)
+            self._revision += 1
+            self._last_action = "capture_hardware_dark_frame"
+            return {
+                "has_dark_frame": True,
+                "dark_mean_adu": round(float(np.mean(dark)), 4),
+                "dark_std_adu": round(float(np.std(dark)), 4),
+                "exposure_ms": cam_ad.get_info().exposure_ms,
+                "snapshot": self._snapshot_locked(),
+            }
+
+    def load_hardware_calibration_npz(
+        self,
+        path: str,
+        *,
+        slm_node_id: str | None = None,
+        sync_project_params: bool = False,
+    ) -> dict[str, Any]:
+        with self._lock:
+            slm_node = (
+                next((n for n in self._project["nodes"] if n["id"] == slm_node_id), None)
+                if slm_node_id
+                else next((n for n in self._project["nodes"] if n["kind"] == "slm"), None)
+            )
+            sid = slm_node["id"] if slm_node is not None else (slm_node_id or "slm1")
+            cal = self._hardware.load_calibration_npz(path, slm_node_id=sid)
+
+            if sync_project_params:
+                for n in self._project["nodes"]:
+                    if n["kind"] == "laser":
+                        n["params"]["wavelength_nm"] = validate_node_param("laser", "wavelength_nm", cal.wavelength_nm)
+                    elif n["kind"] == "slm" and n["id"] == sid:
+                        ny_s, nx_s = cal.slm_shape
+                        n["params"]["res_x"] = validate_node_param("slm", "res_x", float(nx_s))
+                        n["params"]["res_y"] = validate_node_param("slm", "res_y", float(ny_s))
+                        n["params"]["pixel_pitch_um"] = validate_node_param(
+                            "slm", "pixel_pitch_um", float(cal.slm_pitch_um[0])
+                        )
+                    elif n["kind"] == "camera":
+                        ny_c, nx_c = cal.camera_shape
+                        px_c = float(cal.camera_pitch_um[0])
+                        n["params"]["pixel_pitch_um"] = validate_node_param("camera", "pixel_pitch_um", px_c)
+                        w_mm = round(nx_c * px_c * 1e-3, 3)
+                        h_mm = round(ny_c * px_c * 1e-3, 3)
+                        if 0.5 <= w_mm <= 50.0:
+                            n["params"]["sensor_width_mm"] = w_mm
+                        if 0.5 <= h_mm <= 50.0:
+                            n["params"]["sensor_height_mm"] = h_mm
+
+            self._recompute_locked()
+            self._revision += 1
+            self._last_action = f"load_calibration_npz:{Path(path).name}"
+            return {
+                "calibration": cal.to_summary_dict(),
+                "snapshot": self._snapshot_locked(),
+            }
 
     def capture_hardware_frame(
         self,
@@ -1526,11 +1773,39 @@ class SharedProjectSession:
                 res["png_url"] = f"/api/v1/session/camera-sim/frame/{fid}.png"
             return res
 
-    def get_active_slm_pattern(self, node_id: str, nx: int = 128, ny: int = 128) -> dict[str, Any]:
+    def get_active_slm_pattern(
+        self,
+        node_id: str,
+        nx: int = 128,
+        ny: int = 128,
+        *,
+        native: bool = False,
+    ) -> dict[str, Any]:
         with self._lock:
-            synth = self.synthesize_slm_preview(node_id, nx=nx, ny=ny)
+            slm = self.get_slm(node_id)
+            node = next((n for n in self._project["nodes"] if n["id"] == node_id), None)
+            if node is None:
+                raise KeyError(f"Unknown SLM node_id '{node_id}'.")
+            if native:
+                p = node.get("params", {})
+                nx = max(32, min(4096, int(round(float(p.get("res_x", 512.0))))))
+                ny = max(32, min(4096, int(round(float(p.get("res_y", 512.0))))))
+            include_lists = (nx * ny) <= 262144
+            synth = slm.synthesize(
+                nx=nx,
+                ny=ny,
+                base_correction_rad=self._hardware.get_slm_base_correction(node_id),
+                v_2pi=self._hardware.get_slm_v_2pi(node_id),
+                include_arrays=include_lists,
+                return_numpy=True,
+            )
+            q_arr = np.asarray(synth.pop("_quantized_levels"), dtype=np.uint8)
+            synth.pop("_wrapped_rad", None)
+            synth.pop("_unwrapped_rad", None)
+            synth["quantized_u8_b64"] = base64.b64encode(q_arr.tobytes(order="C")).decode("ascii")
             synth["slm_phase_revision"] = self._hardware.slm_phase_revision
             synth["png_url"] = f"/api/v1/session/slm/{node_id}/export.png"
+            synth["bmp_url"] = f"/api/v1/session/slm/{node_id}/export.bmp"
             return synth
 
     def post_human_escalation(

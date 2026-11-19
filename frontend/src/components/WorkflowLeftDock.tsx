@@ -406,7 +406,8 @@ export const WorkflowLeftDock: React.FC = () => {
                 [
                   ["twin_sim", "孪生仿真 (Twin Sim)"],
                   ["virtual_rig", "虚拟实机 (含未知装调误差)"],
-                  ["external_stream", "外部实机流 HTTP"],
+                  ["local_driver", "本地驱动适配器 (Local Driver)"],
+                  ["external_stream", "外部实机流 HTTP (Worker)"],
                 ] as const
               ).map(([mode, label]) => {
                 const active = (hardwareStatus?.mode ?? "twin_sim") === mode;
@@ -461,6 +462,33 @@ export const WorkflowLeftDock: React.FC = () => {
               </div>
             )}
 
+            {hardwareStatus?.mode === "local_driver" && (
+              <div
+                style={{
+                  padding: "5px 6px",
+                  borderRadius: 4,
+                  background: "#ffffff",
+                  border: "1px solid #e2e8f0",
+                  fontSize: 10,
+                  color: "#475569",
+                  lineHeight: 1.45,
+                }}
+              >
+                <div>
+                  SLM 驱动:{" "}
+                  <strong>
+                    {Object.values(hardwareStatus.local_drivers?.slms ?? {})[0]?.driver_name ?? "未挂载"}
+                  </strong>
+                </div>
+                <div>
+                  相机驱动:{" "}
+                  <strong>
+                    {Object.values(hardwareStatus.local_drivers?.cameras ?? {})[0]?.driver_name ?? "未挂载"}
+                  </strong>
+                </div>
+              </div>
+            )}
+
             {hardwareStatus?.mode === "external_stream" && (
               <div
                 style={{
@@ -478,11 +506,12 @@ export const WorkflowLeftDock: React.FC = () => {
                   推帧: <code>/api/v1/hardware/camera/{firstCamId}/push-frame</code>
                 </div>
                 <div>
-                  上屏: <code>/api/v1/hardware/slm/{firstSlmId}/active-pattern</code>
+                  上屏: <code>/api/v1/hardware/slm/{firstSlmId}/active-pattern?native=true</code>
                 </div>
                 <div style={{ marginTop: 2, color: "#0f172a", fontWeight: 600 }}>
                   已收帧: #{hardwareStatus.external_cameras[firstCamId]?.frame_seq ?? 0} · SLM rev #
                   {hardwareStatus.slm_phase_revision}
+                  {hardwareStatus.external_cameras[firstCamId]?.is_synced_to_slm ? " (已同步)" : ""}
                 </div>
               </div>
             )}
