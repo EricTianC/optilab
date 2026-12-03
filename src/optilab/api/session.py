@@ -7,6 +7,7 @@ import copy
 from datetime import datetime, timezone
 import json
 import math
+import os
 from pathlib import Path
 import re
 import threading
@@ -16,6 +17,13 @@ import numpy as np
 from scipy.optimize import least_squares
 import torch
 
+from optilab.api.facility import (
+    RevisionConflictError,
+    TransactionOpError,
+    apply_ir_ops_to_draft,
+    build_session_digest,
+    compute_project_diff,
+)
 from optilab.cad.alignment import display_escaped_rays, plan_alignment
 from optilab.cad.constraints import (
     AxialDistanceConstraint,
@@ -49,6 +57,7 @@ from optilab.sim.tolerance import (
 )
 from optilab.sim.camera_sim import simulate_camera_capture
 from optilab.devices.bridge import HardwareBridgeManager, HardwareMode
+from optilab.devices.selftest import run_hardware_selftest, selftest_from_specs
 from optilab.devices.slm import (
     SLMDevice,
     encode_grayscale_png,
@@ -725,7 +734,14 @@ class SharedProjectSession:
     def __init__(self, max_history: int = 60, storage_dir: Path | str | None = None) -> None:
         self._lock = threading.RLock()
         self._max_history = max_history
-        self._storage_dir = Path(storage_dir) if storage_dir is not None else Path(".optilab_projects")
+        env_data_dir = os.environ.get("OPTILAB_DATA_DIR")
+        if storage_dir is not None:
+            resolved_dir = Path(storage_dir)
+        elif env_data_dir and env_data_dir.strip():
+            resolved_dir = Path(env_data_dir.strip())
+        else:
+            resolved_dir = Path(".optilab_projects")
+        self._storage_dir = resolved_dir
         self._storage_dir.mkdir(parents=True, exist_ok=True)
         self._project_id: str = "laser-lens-camera"
         self._project: dict[str, Any] = make_default_project()
@@ -733,6 +749,8 @@ class SharedProjectSession:
         self._future: list[tuple[str, dict[str, Any]]] = []
         self._revision: int = 1
         self._last_action: str = "init"
+        self._max_revision_log: int = 200
+        self._revision_log: list[dict[str, Any]] = []
         self._solve_report: dict[str, Any] | None = None
         self._segments: list[dict[str, Any]] = []
         self._tolerance_report: dict[str, Any] | None = None
@@ -744,6 +762,30 @@ class SharedProjectSession:
         self._hardware = HardwareBridgeManager()
         self._human_escalation: dict[str, Any] | None = None
         self._recompute_locked()
+        self._record_revision_locked("init")
+
+    @property
+    def storage_dir(self) -> Path:
+        return self._storage_dir
+
+    def _record_revision_locked(self, action_label: str) -> None:
+        self._revision_log.append(
+            {
+                "revision": self._revision,
+                "project_id": self._project_id,
+                "action": action_label,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "project": copy.deepcopy(self._project),
+                "human_escalation": copy.deepcopy(self._human_escalation),
+            }
+        )
+        if len(self._revision_log) > self._max_revision_log:
+            self._revision_log.pop(0)
+
+    def _bump_revision_locked(self, action_label: str) -> None:
+        self._revision += 1
+        self._last_action = action_label
+        self._record_revision_locked(action_label)
 
     def _project_file(self, project_id: str) -> Path:
         safe_id = re.sub(r"[^a-zA-Z0-9_-]", "", project_id)
@@ -887,8 +929,7 @@ class SharedProjectSession:
                 if len(self._past) > self._max_history:
                     self._past.pop(0)
                 self._future.clear()
-            self._revision += 1
-            self._last_action = action_label
+            self._bump_revision_locked(action_label)
             self._save_to_disk_locked()
             return self._snapshot_locked()
 
@@ -925,8 +966,7 @@ class SharedProjectSession:
             self._past.clear()
             self._future.clear()
             self._recompute_locked()
-            self._revision += 1
-            self._last_action = f"new_project:{self._project_id}"
+            self._bump_revision_locked(f"new_project:{self._project_id}")
             self._save_to_disk_locked()
             return self._snapshot_locked()
 
@@ -958,8 +998,7 @@ class SharedProjectSession:
             self._past.clear()
             self._future.clear()
             self._recompute_locked()
-            self._revision += 1
-            self._last_action = f"open_project:{project_id}"
+            self._bump_revision_locked(f"open_project:{project_id}")
             return self._snapshot_locked()
 
     def duplicate_project(self, new_name: str | None = None) -> dict[str, Any]:
@@ -972,8 +1011,7 @@ class SharedProjectSession:
             self._project["name"] = target_name
             self._past.clear()
             self._future.clear()
-            self._revision += 1
-            self._last_action = f"duplicate_project:{self._project_id}"
+            self._bump_revision_locked(f"duplicate_project:{self._project_id}")
             self._save_to_disk_locked()
             return self._snapshot_locked()
 
@@ -985,8 +1023,7 @@ class SharedProjectSession:
             if not path.exists():
                 raise KeyError(f"Saved project '{project_id}' not found.")
             path.unlink()
-            self._revision += 1
-            self._last_action = f"delete_project:{project_id}"
+            self._bump_revision_locked(f"delete_project:{project_id}")
             return self._snapshot_locked()
 
     def replace_project(self, project_dict: dict[str, Any], record_history: bool = True, action_label: str = "replace_project") -> dict[str, Any]:
@@ -1416,8 +1453,7 @@ class SharedProjectSession:
             self._future.insert(0, (label, copy.deepcopy(self._project)))
             self._project = copy.deepcopy(prev_project)
             self._recompute_locked()
-            self._revision += 1
-            self._last_action = f"undo:{label}"
+            self._bump_revision_locked(f"undo:{label}")
             self._save_to_disk_locked()
             return self._snapshot_locked()
 
@@ -1429,8 +1465,7 @@ class SharedProjectSession:
             self._past.append((label, copy.deepcopy(self._project)))
             self._project = copy.deepcopy(next_project)
             self._recompute_locked()
-            self._revision += 1
-            self._last_action = f"redo:{label}"
+            self._bump_revision_locked(f"redo:{label}")
             self._save_to_disk_locked()
             return self._snapshot_locked()
 
@@ -1807,8 +1842,7 @@ class SharedProjectSession:
                 slm_driver_kwargs=slm_driver_kwargs,
                 camera_driver_kwargs=camera_driver_kwargs,
             )
-            self._revision += 1
-            self._last_action = f"hardware_config:{mode}"
+            self._bump_revision_locked(f"hardware_config:{mode}")
             return self._snapshot_locked()
 
     def push_external_camera_frame(
@@ -1842,8 +1876,7 @@ class SharedProjectSession:
                 roi_px=roi_px,
                 dark_subtracted=dark_subtracted,
             )
-            self._revision += 1
-            self._last_action = f"push_external_frame:{camera_node_id}"
+            self._bump_revision_locked(f"push_external_frame:{camera_node_id}")
             return self._snapshot_locked()
 
     def set_slm_hardware_correction(
@@ -1900,8 +1933,7 @@ class SharedProjectSession:
                 raise ValueError("Provide bmp_path, bmp_b64, phase_rad, v_2pi, or clear=True.")
 
             self._recompute_locked()
-            self._revision += 1
-            self._last_action = f"slm_hardware_correction:{node_id}"
+            self._bump_revision_locked(f"slm_hardware_correction:{node_id}")
             return self._snapshot_locked()
 
     def configure_hardware_camera(
@@ -1936,8 +1968,7 @@ class SharedProjectSession:
                 clear_roi=clear_roi,
                 frames_to_average=frames_to_average,
             )
-            self._revision += 1
-            self._last_action = "configure_hardware_camera"
+            self._bump_revision_locked("configure_hardware_camera")
             return {"camera_info": info.to_dict(), "snapshot": self._snapshot_locked()}
 
     def auto_expose_hardware_camera(
@@ -1971,8 +2002,7 @@ class SharedProjectSession:
                 max_ms=float(max_ms),
                 frames=int(frames),
             )
-            self._revision += 1
-            self._last_action = "auto_expose_hardware_camera"
+            self._bump_revision_locked("auto_expose_hardware_camera")
             res["snapshot"] = self._snapshot_locked()
             return res
 
@@ -1989,12 +2019,10 @@ class SharedProjectSession:
                 raise RuntimeError("No local camera driver attached; switch hardware mode to 'local_driver' first.")
             if clear:
                 cam_ad.clear_dark_frame()
-                self._revision += 1
-                self._last_action = "clear_hardware_dark_frame"
+                self._bump_revision_locked("clear_hardware_dark_frame")
                 return {"has_dark_frame": False, "snapshot": self._snapshot_locked()}
             dark = cam_ad.capture_dark_frame(frames=frames)
-            self._revision += 1
-            self._last_action = "capture_hardware_dark_frame"
+            self._bump_revision_locked("capture_hardware_dark_frame")
             return {
                 "has_dark_frame": True,
                 "dark_mean_adu": round(float(np.mean(dark)), 4),
@@ -2042,8 +2070,7 @@ class SharedProjectSession:
                             n["params"]["sensor_height_mm"] = h_mm
 
             self._recompute_locked()
-            self._revision += 1
-            self._last_action = f"load_calibration_npz:{Path(path).name}"
+            self._bump_revision_locked(f"load_calibration_npz:{Path(path).name}")
             return {
                 "calibration": cal.to_summary_dict(),
                 "snapshot": self._snapshot_locked(),
@@ -2160,15 +2187,13 @@ class SharedProjectSession:
                 "severity": sev,
                 "created_at": datetime.now(timezone.utc).isoformat(),
             }
-            self._revision += 1
-            self._last_action = "post_human_escalation"
+            self._bump_revision_locked("post_human_escalation")
             return self._snapshot_locked()
 
     def clear_human_escalation(self) -> dict[str, Any]:
         with self._lock:
             self._human_escalation = None
-            self._revision += 1
-            self._last_action = "clear_human_escalation"
+            self._bump_revision_locked("clear_human_escalation")
             return self._snapshot_locked()
 
     def calibrate_as_built_from_probes(
@@ -2595,3 +2620,217 @@ class SharedProjectSession:
                 "verification_measured": verif.get("measured"),
                 "snapshot": self.get_snapshot(),
             }
+
+    # ------------------------------------------------------------------
+    # Harness-Agnostic Facility Primitives: Digest, Diff, Transaction IR, Selftest
+    # ------------------------------------------------------------------
+
+    def _build_digest_locked(self, target_node_id: str | None = None) -> dict[str, Any]:
+        return build_session_digest(
+            project_id=self._project_id,
+            revision=self._revision,
+            last_action=self._last_action,
+            storage_dir=str(self._storage_dir),
+            project=self._project,
+            solve_report=self._solve_report,
+            segments=self._segments,
+            escaped_rays=self._escaped_rays,
+            gaussian_result=self._gaussian_result,
+            triage_report=self._triage_report,
+            hardware_status=self._hardware.get_status(),
+            human_escalation=self._human_escalation,
+            target_node_id=target_node_id,
+        )
+
+    def get_digest(self, target_node_id: str | None = None) -> dict[str, Any]:
+        """Return a compact stage-aware digest of the shared optical bench."""
+        with self._lock:
+            return self._build_digest_locked(target_node_id=target_node_id)
+
+    def get_diff(self, since_revision: int) -> dict[str, Any]:
+        """Return a semantic diff from ``since_revision`` to the current session revision."""
+        with self._lock:
+            curr_entry = self._revision_log[-1]
+            if since_revision >= self._revision:
+                return compute_project_diff(curr_entry, curr_entry, [], truncated=False)
+
+            base_idx = next(
+                (i for i, item in enumerate(self._revision_log) if item["revision"] == since_revision),
+                None,
+            )
+            truncated = False
+            if base_idx is None:
+                base_idx = 0
+                truncated = True
+            base_entry = self._revision_log[base_idx]
+            actions = [
+                {
+                    "revision": item["revision"],
+                    "action": item["action"],
+                    "timestamp": item["timestamp"],
+                }
+                for item in self._revision_log[base_idx + 1 :]
+            ]
+            return compute_project_diff(base_entry, curr_entry, actions, truncated=truncated)
+
+    def apply_transaction(
+        self,
+        ops: list[dict[str, Any]],
+        *,
+        dry_run: bool = False,
+        expected_revision: int | None = None,
+        expected_project_id: str | None = None,
+        action_label: str | None = None,
+        include_snapshot: bool = False,
+    ) -> dict[str, Any]:
+        """Atomically validate and (unless ``dry_run=True``) apply a batch of typed Bench IR operations."""
+        if not isinstance(ops, list):
+            raise TransactionOpError(
+                op_index=0, op="<batch>", code="invalid_payload", detail="'ops' must be a list of operations."
+            )
+        with self._lock:
+            if expected_project_id is not None and expected_project_id != self._project_id:
+                raise RevisionConflictError(
+                    expected_revision=expected_revision if expected_revision is not None else self._revision,
+                    current_revision=self._revision,
+                    project_id=self._project_id,
+                    expected_project_id=expected_project_id,
+                )
+            if expected_revision is not None and int(expected_revision) != self._revision:
+                raise RevisionConflictError(
+                    expected_revision=int(expected_revision),
+                    current_revision=self._revision,
+                    project_id=self._project_id,
+                )
+
+            base_rev = self._revision
+            draft = copy.deepcopy(self._project)
+            slm_touched = apply_ir_ops_to_draft(
+                draft,
+                ops,
+                registry_by_kind=REGISTRY_BY_KIND,
+                valid_workflow_stages=VALID_WORKFLOW_STAGES,
+                frozen_stage_error=_FROZEN_STAGE_ERROR,
+                default_error_spec=DEFAULT_ERROR_SPEC,
+                normalize_workflow_stage_fn=_normalize_workflow_stage,
+                validate_node_param_fn=validate_node_param,
+                normalize_error_spec_fn=normalize_error_spec,
+                normalize_constraint_fn=normalize_constraint_dict,
+                build_assembly_fn=build_assembly_from_dicts,
+                plan_alignment_fn=plan_alignment,
+                analyze_triage_fn=analyze_alignment_triage,
+                make_phase_layer_fn=make_phase_layer,
+            )
+
+            # Evaluate draft physics & geometry before committing (or return directly in dry_run)
+            assembly, solve_dict = _solve_or_freeze_assembly(draft)
+            if not solve_dict["geometry_frozen"]:
+                solved_poses = solve_dict["poses"]
+                for n in draft["nodes"]:
+                    if n["id"] in solved_poses:
+                        n["pose"] = solved_poses[n["id"]]
+
+            if dry_run:
+                has_laser = any(n.kind == "laser" for n in assembly.nodes.values())
+                escaped_objs: list[EscapedRay] = []
+                seg_objs = assembly.trace_optical_axis(escaped_rays=escaped_objs) if has_laser else []
+                segs = [s.to_dict() for s in seg_objs]
+                esc = display_escaped_rays(escaped_objs, draft["bench"])
+                error_specs = {
+                    n["id"]: normalize_error_spec(n.get("error_spec"))
+                    for n in draft["nodes"]
+                }
+                gauss_dict = (
+                    propagate_gaussian_workbench(assembly, sample_points_per_segment=12).to_dict()
+                    if seg_objs
+                    else None
+                )
+                triage_dict = analyze_alignment_triage(assembly, error_specs if seg_objs else {})
+                digest = build_session_digest(
+                    project_id=self._project_id,
+                    revision=base_rev,
+                    last_action="dry_run",
+                    storage_dir=str(self._storage_dir),
+                    project=draft,
+                    solve_report=solve_dict,
+                    segments=segs,
+                    escaped_rays=esc,
+                    gaussian_result=gauss_dict,
+                    triage_report=triage_dict,
+                    hardware_status=self._hardware.get_status(),
+                    human_escalation=self._human_escalation,
+                )
+                return {
+                    "applied": False,
+                    "dry_run": True,
+                    "ops_count": len(ops),
+                    "base_revision": base_rev,
+                    "revision": base_rev,
+                    "digest": digest,
+                }
+
+            label = action_label or f"apply_tx:{len(ops)}"
+
+            def _commit_mutator(target_draft: dict[str, Any]) -> None:
+                target_draft.clear()
+                target_draft.update(copy.deepcopy(draft))
+
+            snap = self._apply_mutation(label, _commit_mutator, record_history=True)
+            if slm_touched:
+                self._hardware.bump_slm_revision()
+                snap["hardware_status"] = self._hardware.get_status()
+
+            out: dict[str, Any] = {
+                "applied": True,
+                "dry_run": False,
+                "ops_count": len(ops),
+                "base_revision": base_rev,
+                "revision": self._revision,
+                "digest": self._build_digest_locked(),
+            }
+            if include_snapshot:
+                out["snapshot"] = snap
+            return out
+
+    def run_hardware_selftest(
+        self,
+        *,
+        slm_driver_spec: str | None = None,
+        camera_driver_spec: str | None = None,
+        slm_driver_kwargs: dict[str, Any] | None = None,
+        camera_driver_kwargs: dict[str, Any] | None = None,
+        live_smoke: bool = False,
+        smoke_tilt_mrad: float = 2.0,
+        smoke_roi_px: tuple[int, int, int, int] | list[int] | None = None,
+    ) -> dict[str, Any]:
+        """Run executable hardware contract checks against driver specs or active local_driver adapters."""
+        roi_tuple = (
+            (int(smoke_roi_px[0]), int(smoke_roi_px[1]), int(smoke_roi_px[2]), int(smoke_roi_px[3]))
+            if smoke_roi_px is not None and len(smoke_roi_px) == 4
+            else None
+        )
+        if slm_driver_spec or camera_driver_spec:
+            return selftest_from_specs(
+                slm_spec=slm_driver_spec,
+                camera_spec=camera_driver_spec,
+                slm_kwargs=slm_driver_kwargs,
+                camera_kwargs=camera_driver_kwargs,
+                live_smoke=live_smoke,
+                smoke_tilt_mrad=smoke_tilt_mrad,
+                smoke_roi_px=roi_tuple,
+            )
+        with self._lock:
+            slm_ad = self._hardware.get_slm_adapter()
+            cam_ad = self._hardware.get_camera_adapter()
+            if slm_ad is None and cam_ad is None:
+                raise RuntimeError(
+                    "No local hardware driver attached; pass slm_driver_spec/camera_driver_spec "
+                    "or configure local_driver mode first."
+                )
+            return run_hardware_selftest(
+                slm=slm_ad,
+                camera=cam_ad,
+                live_smoke=live_smoke,
+                smoke_tilt_mrad=smoke_tilt_mrad,
+                smoke_roi_px=roi_tuple,
+            )

@@ -6,14 +6,19 @@ import gzip
 import base64
 import json
 import math
+import os
+from pathlib import Path
 from typing import Annotated, Any, Literal, Union, get_args
-from fastapi import FastAPI, HTTPException, Response, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, PlainTextResponse
 from pydantic import BaseModel, ConfigDict, Field
 import numpy as np
 import torch
 
 from optilab import __version__
+from optilab.api.agent_docs import DOC_TOPICS, get_topic_doc, render_join_markdown
+from optilab.api.facility import RevisionConflictError, TransactionOpError
 from optilab.api.session import (
     COMPONENT_REGISTRY,
     SharedProjectSession,
@@ -22,6 +27,7 @@ from optilab.api.session import (
 )
 from optilab.cad.alignment import display_escaped_rays
 from optilab.cad.constraints import EscapedRay, InstrumentKind
+from optilab.devices.contracts import SaturationError
 from optilab.sim.gaussian import propagate_gaussian_workbench
 
 app = FastAPI(title="OptiLab CAD & Collaborative Agent API", version=__version__)
@@ -382,14 +388,78 @@ class SessionConstraintPatchRequest(BaseModel):
     weight: float | None = None
 
 
+class BenchTransactionRequest(BaseModel):
+    ops: list[dict[str, Any]]
+    dry_run: bool = False
+    expected_revision: int | None = None
+    expected_project_id: str | None = None
+    action_label: str | None = None
+    include_snapshot: bool = False
+
+
+class HardwareSelftestRequest(BaseModel):
+    slm_driver_spec: str | None = None
+    camera_driver_spec: str | None = None
+    slm_driver_kwargs: dict[str, Any] | None = None
+    camera_driver_kwargs: dict[str, Any] | None = None
+    live_smoke: bool = False
+    smoke_tilt_mrad: float = 2.0
+    smoke_roi_px: list[int] | None = None
+
+
+def _resolve_static_ui_dir() -> Path | None:
+    if os.environ.get("OPTILAB_SERVE_UI", "1").strip().lower() in ("0", "false", "no"):
+        return None
+    env_dir = os.environ.get("OPTILAB_STATIC_DIR")
+    candidates: list[Path] = []
+    if env_dir and env_dir.strip():
+        candidates.append(Path(env_dir.strip()))
+    here = Path(__file__).resolve()
+    if len(here.parents) >= 4:
+        candidates.append(here.parents[3] / "frontend" / "dist")
+    candidates.append(Path.cwd() / "frontend" / "dist")
+    for cand in candidates:
+        if (cand / "index.html").is_file():
+            return cand.resolve()
+    return None
+
+
 @app.get("/api/v1/health")
 def health() -> dict[str, Any]:
+    ui_dir = _resolve_static_ui_dir()
     return {
         "status": "ok",
         "version": __version__,
         "torch_version": torch.__version__,
         "cuda_available": bool(torch.cuda.is_available()),
+        "storage_dir": str(session.storage_dir),
+        "ui_served": ui_dir is not None,
     }
+
+
+@app.get("/JOIN.md", response_class=PlainTextResponse)
+@app.get("/JOIN.txt", response_class=PlainTextResponse)
+def join_markdown(request: Request) -> PlainTextResponse:
+    base_url = str(request.base_url).rstrip("/")
+    ui_url = base_url if _resolve_static_ui_dir() is not None else None
+    return PlainTextResponse(
+        content=render_join_markdown(api_url=base_url, ui_url=ui_url),
+        media_type="text/markdown; charset=utf-8",
+    )
+
+
+@app.get("/api/v1/docs")
+def list_agent_docs() -> dict[str, Any]:
+    return {"topics": list(DOC_TOPICS), "join_url": "/JOIN.md"}
+
+
+@app.get("/api/v1/docs/{topic}", response_class=PlainTextResponse)
+def get_agent_doc(topic: str) -> PlainTextResponse:
+    try:
+        content = get_topic_doc(topic)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return PlainTextResponse(content=content, media_type="text/markdown; charset=utf-8")
 
 
 @app.get("/api/v1/registry")
@@ -462,6 +532,40 @@ def sim_gaussian(req: GaussianSimRequest) -> dict[str, Any]:
 @app.get("/api/v1/session")
 def get_session() -> dict[str, Any]:
     return session.get_snapshot()
+
+
+@app.get("/api/v1/session/digest")
+def get_session_digest(target_node_id: str | None = None) -> dict[str, Any]:
+    return session.get_digest(target_node_id=target_node_id)
+
+
+@app.get("/api/v1/session/diff")
+def get_session_diff(since_revision: int) -> dict[str, Any]:
+    return session.get_diff(since_revision=since_revision)
+
+
+@app.post("/api/v1/session/apply")
+async def session_apply_transaction(req: BenchTransactionRequest) -> dict[str, Any]:
+    try:
+        res = session.apply_transaction(
+            req.ops,
+            dry_run=req.dry_run,
+            expected_revision=req.expected_revision,
+            expected_project_id=req.expected_project_id,
+            action_label=req.action_label,
+            include_snapshot=req.include_snapshot,
+        )
+    except RevisionConflictError as exc:
+        raise HTTPException(status_code=409, detail=exc.to_detail()) from exc
+    except TransactionOpError as exc:
+        status = 404 if exc.code == "not_found" else 400
+        raise HTTPException(status_code=status, detail=exc.to_detail()) from exc
+    except (KeyError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not req.dry_run:
+        bcast = res.get("snapshot") if isinstance(res.get("snapshot"), dict) else session.get_snapshot()
+        await ws_hub.broadcast(bcast)
+    return res
 
 
 @app.get("/api/v1/projects")
@@ -1047,6 +1151,18 @@ async def hardware_camera_auto_expose(req: HardwareCameraAutoExposeRequest) -> d
             max_ms=req.max_ms,
             frames=req.frames,
         )
+    except SaturationError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "saturation_error",
+                "message": str(exc),
+                "peak_adu": exc.peak_adu,
+                "max_adu": exc.max_adu,
+                "exposure_ms": exc.exposure_ms,
+                "roi_px": list(exc.roi_px) if exc.roi_px is not None else None,
+            },
+        ) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
@@ -1054,6 +1170,25 @@ async def hardware_camera_auto_expose(req: HardwareCameraAutoExposeRequest) -> d
     if res.get("snapshot"):
         await ws_hub.broadcast(res["snapshot"])
     return res
+
+
+@app.post("/api/v1/hardware/selftest")
+def hardware_selftest(req: HardwareSelftestRequest | None = None) -> dict[str, Any]:
+    body = req or HardwareSelftestRequest()
+    try:
+        return session.run_hardware_selftest(
+            slm_driver_spec=body.slm_driver_spec,
+            camera_driver_spec=body.camera_driver_spec,
+            slm_driver_kwargs=body.slm_driver_kwargs,
+            camera_driver_kwargs=body.camera_driver_kwargs,
+            live_smoke=body.live_smoke,
+            smoke_tilt_mrad=body.smoke_tilt_mrad,
+            smoke_roi_px=body.smoke_roi_px,
+        )
+    except (ValueError, ImportError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @app.post("/api/v1/hardware/camera/dark-frame")
@@ -1222,8 +1357,30 @@ MCP_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "get_bench_state",
-        "description": "Get full current optical bench project (nodes, constraints, solved poses, beam segments, Gaussian results, BOM).",
+        "description": "Get full current optical bench project (nodes, constraints, solved poses, beam segments, Gaussian results, BOM). Prefer get_bench_digest for compact summaries.",
         "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "get_bench_digest",
+        "description": "Get a compact, stage-aware optical bench digest (revision, solve/DoF, nodes, constraints, beam/escaped rays, triage, hardware sync, warnings).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"target_node_id": {"type": "string"}},
+        },
+    },
+    {
+        "name": "get_bench_diff",
+        "description": "Get semantic diff of bench edits made since since_revision (e.g. concurrent human UI edits).",
+        "inputSchema": {
+            "type": "object",
+            "required": ["since_revision"],
+            "properties": {"since_revision": {"type": "integer"}},
+        },
+    },
+    {
+        "name": "apply_bench_transaction",
+        "description": "Atomically validate and optionally apply a closed list of Bench IR ops (supports dry_run=true pre-validation and expected_revision optimistic lock).",
+        "inputSchema": BenchTransactionRequest.model_json_schema(),
     },
     {
         "name": "add_component",
@@ -1607,6 +1764,11 @@ MCP_TOOLS: list[dict[str, Any]] = [
         "description": "Clear the active human-in-the-loop alignment escalation banner.",
         "inputSchema": {"type": "object", "properties": {}},
     },
+    {
+        "name": "run_hardware_selftest",
+        "description": "Run executable SLM/Camera hardware contract checks (shape, quantization, base correction, auto_exposure=False, dark-frame lock, optional live grating smoke test).",
+        "inputSchema": HardwareSelftestRequest.model_json_schema(),
+    },
 ]
 
 
@@ -1648,6 +1810,21 @@ async def mcp_endpoint(req: MCPRequest) -> dict[str, Any]:
             data: Any = {"components": COMPONENT_REGISTRY}
         elif tool_name == "get_bench_state":
             data = session.get_snapshot()
+        elif tool_name == "get_bench_digest":
+            data = session.get_digest(target_node_id=args.get("target_node_id"))
+        elif tool_name == "get_bench_diff":
+            data = session.get_diff(since_revision=int(args["since_revision"]))
+        elif tool_name == "apply_bench_transaction":
+            tx_req = BenchTransactionRequest.model_validate(args)
+            data = session.apply_transaction(
+                tx_req.ops,
+                dry_run=tx_req.dry_run,
+                expected_revision=tx_req.expected_revision,
+                expected_project_id=tx_req.expected_project_id,
+                action_label=tx_req.action_label,
+                include_snapshot=tx_req.include_snapshot,
+            )
+            mutated = not tx_req.dry_run
         elif tool_name == "add_component":
             add_req = SessionNodeAddRequest.model_validate(args)
             data = session.add_node(
@@ -1844,6 +2021,17 @@ async def mcp_endpoint(req: MCPRequest) -> dict[str, Any]:
         elif tool_name == "clear_human_intervention":
             data = session.clear_human_escalation()
             mutated = True
+        elif tool_name == "run_hardware_selftest":
+            st_req = HardwareSelftestRequest.model_validate(args)
+            data = session.run_hardware_selftest(
+                slm_driver_spec=st_req.slm_driver_spec,
+                camera_driver_spec=st_req.camera_driver_spec,
+                slm_driver_kwargs=st_req.slm_driver_kwargs,
+                camera_driver_kwargs=st_req.camera_driver_kwargs,
+                live_smoke=st_req.live_smoke,
+                smoke_tilt_mrad=st_req.smoke_tilt_mrad,
+                smoke_roi_px=st_req.smoke_roi_px,
+            )
         else:
             return err(-32602, f"Unknown tool '{tool_name}'.")
     except (KeyError, ValueError, RuntimeError) as exc:
@@ -1855,6 +2043,43 @@ async def mcp_endpoint(req: MCPRequest) -> dict[str, Any]:
         )
 
     if mutated and isinstance(data, dict):
-        bcast = data.get("snapshot") if isinstance(data.get("snapshot"), dict) else data
+        bcast = (
+            data.get("snapshot")
+            if isinstance(data.get("snapshot"), dict)
+            else (data if "project" in data else session.get_snapshot())
+        )
         await ws_hub.broadcast(bcast)
     return ok({"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False)}]})
+
+
+# ----------------------------------------------------------------------
+# Optional Single-Port Static Web UI Serving (for one-prompt deployments)
+# ----------------------------------------------------------------------
+
+
+@app.get("/", include_in_schema=False)
+def serve_root_or_discovery() -> Any:
+    ui_dir = _resolve_static_ui_dir()
+    if ui_dir is not None:
+        return FileResponse(ui_dir / "index.html")
+    return {
+        "service": "optilab",
+        "version": __version__,
+        "ui_served": False,
+        "join_url": "/JOIN.md",
+        "health_url": "/api/v1/health",
+        "hint": "Build frontend (`npm --prefix frontend run build`) for single-port UI, or run Vite dev server.",
+    }
+
+
+@app.get("/{full_path:path}", include_in_schema=False)
+def serve_static_ui_asset(full_path: str) -> Any:
+    if full_path.startswith("api/") or full_path == "api":
+        raise HTTPException(status_code=404, detail=f"Unknown API route '/{full_path}'.")
+    ui_dir = _resolve_static_ui_dir()
+    if ui_dir is None:
+        raise HTTPException(status_code=404, detail="Not found.")
+    candidate = (ui_dir / full_path).resolve()
+    if candidate.is_file() and candidate.is_relative_to(ui_dir):
+        return FileResponse(candidate)
+    return FileResponse(ui_dir / "index.html")

@@ -2,7 +2,19 @@
 
 OptiLab 是光学平台 CAD 与可微数字孪生工作台。可在 2D 原理图中布置和约束元件，在 3D 中查看光路，并用高斯传播、公差分析和衍射仿真预测相机成像。SLM 图样编辑、虚拟实机和设备桥接共用同一个工程会话；只体验仿真不需要连接设备。
 
-## 本地启动
+## 用 Agent 一条 Prompt 启动与协作（推荐）
+
+OptiLab 设计为 **Harness 无关** 的人机协同光学设施（本体 0 LLM）：人类在浏览器中实时查看与微调 2D/3D 光路，任意外部 Coding Agent（如 `omp`、Antigravity、Claude Code、Codex、Gemini CLI 等）可通过 `optilab` CLI 或 HTTP API 直接完成部署、光路构建、公差/衍射仿真及 Windows 实机联调。
+
+将仓库的 [AGENT.md](AGENT.md)（服务启动后亦托管于 `GET /JOIN.md`）交给任意 Agent 即可：
+
+```text
+阅读 AGENT.md，在本机部署并启动 OptiLab（单端口 UI），运行 optilab doctor 汇报状态，然后把浏览器工作台链接发给我。
+```
+
+如果是实验室 Windows 实机联调，补充说明需接入的 SLM/相机型号即可，Agent 会按需加载 `optilab doc hardware` 并通过 `optilab hw selftest` 完成物理契约核验后再进入闭环。
+
+## 手动本地启动
 
 从源码运行即可，不需要构建前端产物。需要 Python 3.12+、`uv`、Node.js（建议 22 LTS 或更新版本）和 `npm`。一键脚本支持 Bash 4.3+（Linux/macOS）或 PowerShell 5.1+（Windows）。
 
@@ -84,6 +96,7 @@ repo_root="$PWD"
 (cd "$(mktemp -d)" && "$repo_root/.venv/bin/python" -m pytest "$repo_root/tests")
 ```
 
+- [Agent 自引导部署与协作契约](AGENT.md)
 - [工程交接与 API 清单](docs/HANDOFF.md)
 - [架构与技术说明](docs/ARCHITECTURE_AND_TECH_STACK.md)
 - [Windows / Linux 实机接入指南](docs/HARDWARE_ABSTRACTION_AND_WINDOWS_GUIDE.md)

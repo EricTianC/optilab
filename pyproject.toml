@@ -25,6 +25,7 @@ dev = [
 ]
 
 [project.scripts]
+optilab = "optilab.agent_cli:entrypoint"
 optilab-demo = "optilab.cli:main"
 
 [tool.setuptools.packages.find]

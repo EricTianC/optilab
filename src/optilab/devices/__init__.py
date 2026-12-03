@@ -25,6 +25,7 @@ from optilab.devices.contracts import (
     decode_grayscale_bmp,
     encode_grayscale_bmp,
 )
+from optilab.devices.selftest import run_hardware_selftest, selftest_from_specs
 from optilab.devices.slm import (
     SLMDevice,
     SLMGeometryMode,
@@ -64,5 +65,7 @@ __all__ = [
     "make_phase_layer",
     "register_camera_driver",
     "register_slm_driver",
+    "run_hardware_selftest",
+    "selftest_from_specs",
     "synthesize_slm_pattern",
 ]

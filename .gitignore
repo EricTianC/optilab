@@ -1,6 +1,7 @@
 # Agent & runtime scratch
 .agent_works/
 .optilab_projects/
+.optilab_runtime/
 
 # Environments & Nix/direnv
 .direnv/
