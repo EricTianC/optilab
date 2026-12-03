@@ -56,6 +56,7 @@ def test_data_dir_env_and_docs_endpoints(tmp_path: Path, monkeypatch: pytest.Mon
         assert r_join.status_code == 200
         assert "OptiLab" in r_join.text
         assert "optilab" in r_join.text
+        assert "Idempotent Deploy" in r_join.text
 
         r_topics = client.get("/api/v1/docs")
         assert r_topics.status_code == 200

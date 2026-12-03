@@ -8,13 +8,14 @@ from pathlib import Path
 DOC_TOPICS: tuple[str, ...] = ("index", "design", "align", "hardware", "ir", "eval", "exit-codes")
 
 
-def _repo_agent_md_path() -> Path | None:
-    # Resolve repo root AGENT.md if running from an editable checkout
+def _repo_join_md_path() -> Path | None:
+    # Resolve repo docs/JOIN.md if running from an editable checkout
     here = Path(__file__).resolve()
     for parent in (here.parents[3], here.parents[2], Path.cwd()):
-        cand = parent / "AGENT.md"
-        if cand.is_file():
-            return cand
+        for rel in ("docs/JOIN.md", "AGENT.md"):
+            cand = parent / rel
+            if cand.is_file():
+                return cand
     return None
 
 
@@ -230,7 +231,7 @@ def get_topic_doc(topic: str) -> str:
 
 
 def render_join_markdown(*, api_url: str | None = None, ui_url: str | None = None) -> str:
-    """Return the self-hosted onboarding contract (`/JOIN.md`), preferring root `AGENT.md` when present."""
+    """Return the self-hosted onboarding contract (`/JOIN.md`), preferring `docs/JOIN.md` when present."""
     banner = ""
     if api_url:
         lines = [
@@ -241,7 +242,7 @@ def render_join_markdown(*, api_url: str | None = None, ui_url: str | None = Non
         lines.append(f"> CLI target: `export OPTILAB_URL={api_url}` (PowerShell: `$env:OPTILAB_URL = '{api_url}'`)")
         banner = "\n".join(lines) + "\n\n"
 
-    agent_md = _repo_agent_md_path()
-    if agent_md is not None:
-        return banner + agent_md.read_text(encoding="utf-8")
+    join_md = _repo_join_md_path()
+    if join_md is not None:
+        return banner + join_md.read_text(encoding="utf-8")
     return banner + _TOPIC_DOCS["index"]

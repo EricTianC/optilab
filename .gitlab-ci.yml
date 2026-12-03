@@ -1,0 +1,14 @@
+pages:
+  stage: deploy
+  image: busybox:latest
+  script:
+    - rm -rf public
+    - mkdir -p public/docs
+    - cp -r pages/* public/
+    - cp -r docs/* public/docs/
+    - cp README.md public/README.md
+  artifacts:
+    paths:
+      - public
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH

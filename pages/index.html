@@ -1,0 +1,353 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <title>OptiLab — 光学平台 CAD 与可微数字孪生设施</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="topbar-inner">
+        <a class="brand" href="#top">
+          <span>OptiLab</span>
+          <span class="brand-badge">CAD + Differentiable Twin</span>
+        </a>
+        <nav class="nav-links" aria-label="页面导航">
+          <a href="#prompts">一条 Prompt 启动</a>
+          <a href="#setup">安装与运行</a>
+          <a href="#workflow">三阶段工作流</a>
+          <a href="#cli">CLI 与退出码</a>
+          <a href="#docs">文档导航</a>
+        </nav>
+      </div>
+    </header>
+
+    <main id="top">
+      <!-- Hero -->
+      <section class="hero" aria-labelledby="hero-title">
+        <div>
+          <span class="eyebrow">Harness-Agnostic Optical Facility · Zero-LLM Kernel</span>
+          <h1 id="hero-title">从机械约束光路到 SLM / 相机实机闭环</h1>
+          <p>
+            OptiLab 将 <strong>SE(3) 几何约束求解</strong>、<strong>三级物理引擎</strong>（高斯 ABCD / 公差 / PyTorch 可微衍射与偏振）
+            以及 <strong>SLM + Camera 实机桥接</strong> 封装成同一套确定性设施。人类通过 2D/3D 浏览器工作台把关，
+            任意 Coding Agent（<code>omp</code>、Antigravity、Claude Code、Codex、Gemini CLI）可通过
+            <code>optilab</code> CLI 或 HTTP API 直接接管建模与联调。
+          </p>
+          <div class="hero-actions">
+            <a class="btn btn-primary" href="#prompts">复制 Agent 启动 Prompt</a>
+            <a class="btn" href="#setup">本地安装与单端口启动</a>
+            <a class="btn" href="./docs/JOIN.md">查看 docs/JOIN.md</a>
+          </div>
+        </div>
+
+        <div class="diagram-card" aria-label="4f 折转 SLM 数字孪生光路示意图">
+          <svg viewBox="0 0 460 220" width="100%" height="auto" role="img" aria-label="激光器经反射镜、SLM、透镜到达相机的折转光路">
+            <rect x="8" y="8" width="444" height="204" rx="8" fill="none" stroke="currentColor" stroke-opacity="0.16" />
+            <!-- Optical axis -->
+            <line x1="78" y1="70" x2="210" y2="70" stroke="#ef4444" stroke-width="2.5" />
+            <line x1="210" y1="70" x2="210" y2="155" stroke="#ef4444" stroke-width="2.5" />
+            <line x1="210" y1="155" x2="395" y2="155" stroke="#ef4444" stroke-width="2.5" />
+            <!-- Gaussian envelope -->
+            <path d="M 78 64 Q 145 62 210 58 L 210 82 Q 145 78 78 76 Z" fill="#ef4444" fill-opacity="0.12" />
+            <path d="M 210 144 Q 260 140 295 138 Q 345 148 395 152 L 395 158 Q 345 162 295 172 Q 260 170 210 166 Z" fill="#ef4444" fill-opacity="0.12" />
+            <!-- Laser -->
+            <rect x="24" y="54" width="54" height="32" rx="4" fill="#1e293b" stroke="#38bdf8" stroke-width="1.5" />
+            <text x="51" y="74" text-anchor="middle" font-size="10" fill="#e2e8f0" font-family="monospace">LASER</text>
+            <!-- Mirror 45deg -->
+            <line x1="196" y1="56" x2="224" y2="84" stroke="#38bdf8" stroke-width="4" stroke-linecap="round" />
+            <text x="234" y="64" font-size="10" fill="currentColor" font-family="monospace">MIR 45°</text>
+            <!-- SLM -->
+            <line x1="192" y1="138" x2="228" y2="172" stroke="#2563eb" stroke-width="4.5" stroke-linecap="round" />
+            <text x="150" y="160" text-anchor="middle" font-size="10" fill="currentColor" font-family="monospace">SLM</text>
+            <!-- Lens -->
+            <ellipse cx="295" cy="155" rx="6" ry="24" fill="#38bdf8" fill-opacity="0.24" stroke="#2563eb" stroke-width="1.8" />
+            <text x="295" y="194" text-anchor="middle" font-size="10" fill="currentColor" font-family="monospace">LENS f</text>
+            <!-- Camera -->
+            <rect x="395" y="137" width="40" height="36" rx="4" fill="#1e293b" stroke="#4ade80" stroke-width="1.5" />
+            <text x="415" y="159" text-anchor="middle" font-size="10" fill="#e2e8f0" font-family="monospace">CAM</text>
+          </svg>
+          <div class="diagram-caption">
+            <span>Nominal CAD (SE(3) / SVD DoF) ⊥ error_spec</span>
+            <span>design → align → live</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- 3 Pillars -->
+      <section aria-labelledby="pillars-title">
+        <h2 id="pillars-title">为什么这样设计：把确定性物理做厚，把接入面做薄</h2>
+        <p class="section-lead">无论是浏览器点击、<code>optilab</code> CLI 还是实验室真机桥接，背后始终共享同一个权威会话与物理校验内核。</p>
+        <div class="grid-3">
+          <article class="card">
+            <span class="tag tag-accent">1. 几何与物理神谕</span>
+            <h3>SE(3) 求解 + 三级仿真</h3>
+            <p>支持 12 类光学元件与多支路分光追踪；自动识别欠约束自由度与未命中下游的逸出光线，并提供高斯、Phase A 公差、PyTorch 可微衍射与偏振 Stokes 仿真。</p>
+          </article>
+          <article class="card">
+            <span class="tag tag-ok">2. 非破坏性三阶段</span>
+            <h3>design → align → live</h3>
+            <p>名义几何与搭建误差 <code>error_spec</code> 严格正交。进入装调与联机态后自动锁定名义 CAD 位姿，借助四级物理分诊区分可由 SLM 吸收的像差与必须人工拧旋钮的截光。</p>
+          </article>
+          <article class="card">
+            <span class="tag tag-warn">3. 物理红线与自检</span>
+            <h3>可执行契约门禁</h3>
+            <p>驱动数组形状、<code>auto_exposure=False</code>、<code>flush()</code> 时序与基底校正均由 <code>optilab hw selftest</code> 自动校验；过曝立刻触发 <code>SaturationError</code>（退出码 <code>3</code>）并向 UI 发起人工告警。</p>
+          </article>
+        </div>
+      </section>
+
+      <!-- One-Prompt Onboarding -->
+      <section id="prompts" aria-labelledby="prompts-title">
+        <h2 id="prompts-title">一条 Prompt 让任意 Agent 部署并协作</h2>
+        <p class="section-lead">在克隆好的仓库目录里，把下面对应场景的 Prompt 复制给 <code>omp</code>、Antigravity、Claude Code、Codex 或 Gemini CLI。</p>
+
+        <div class="grid-2">
+          <article class="card">
+            <span class="tag tag-accent">场景 A · 一键部署与光学设计</span>
+            <h3>拉起单端口工作台并验证 4f SLM 光路</h3>
+            <div class="code-box">
+              <button type="button" class="copy-btn" data-copy-target="prompt-design">复制</button>
+              <pre id="prompt-design">阅读 docs/JOIN.md，在本机部署并启动 OptiLab（单端口 UI），运行 optilab doctor 汇报状态。随后新建一个工程，用 optilab apply --dry-run 预检一套 780nm 反射式 SLM + 4f 聚焦光路，确认收敛且无欠约束后提交，跑完公差与衍射相机成像，把工作台链接和关键指标发给我。</pre>
+            </div>
+          </article>
+
+          <article class="card">
+            <span class="tag tag-warn">场景 B · Windows 实验室实机联调</span>
+            <h3>探测驱动、自检过门禁并闭环标定</h3>
+            <div class="code-box">
+              <button type="button" class="copy-btn" data-copy-target="prompt-hw">复制</button>
+              <pre id="prompt-hw">阅读 docs/JOIN.md 和 optilab doc hardware，在这台机器部署并启动 OptiLab。运行 optilab doctor 探测现有硬件环境，判断走 local_driver 还是 external_stream，写出或挂载 SLM/相机驱动后先跑通 optilab hw selftest --live-smoke，再执行 ROI 安全自动曝光与 5 帧探针标定；若遇饱和或超闪耀预算，通过 optilab escalate 通知我人工调整。</pre>
+            </div>
+          </article>
+        </div>
+      </section>
+
+      <!-- Setup Tabs -->
+      <section id="setup" aria-labelledby="setup-title">
+        <h2 id="setup-title">本地安装与启动命令（支持单端口部署与热更新开发）</h2>
+        <p class="section-lead">需要 Python 3.12+、<code>uv</code>、Node.js 22+ 与 <code>npm</code>。单端口模式会将构建好的前端直接托管在 8000 端口。</p>
+
+        <div class="tabs-card">
+          <div class="tablist" role="tablist" aria-label="操作系统安装向导">
+            <button type="button" role="tab" id="tab-unix" aria-selected="true" tabindex="0" data-panel="panel-unix">Linux / macOS</button>
+            <button type="button" role="tab" id="tab-win" aria-selected="false" tabindex="-1" data-panel="panel-win">Windows PowerShell</button>
+          </div>
+
+          <div role="tabpanel" id="panel-unix" aria-labelledby="tab-unix" tabindex="0">
+            <div class="tabpanel-inner">
+              <h4>1. 首次安装（CPU 版，如需 GPU 将 <code>cpu</code> 改为 <code>auto</code>）</h4>
+              <div class="code-box">
+                <button type="button" class="copy-btn" data-copy-target="cmd-unix-install">复制</button>
+                <pre id="cmd-unix-install">uv venv
+uv pip install --torch-backend=cpu -e '.[dev]'
+npm --prefix frontend ci</pre>
+              </div>
+              <h4>2. 启动单端口工作台并自检（或运行 <code>./scripts/dev.sh</code> 启用前端热更新）</h4>
+              <div class="code-box">
+                <button type="button" class="copy-btn" data-copy-target="cmd-unix-up">复制</button>
+                <pre id="cmd-unix-up">.venv/bin/optilab up --build-ui
+.venv/bin/optilab doctor
+# 打开 http://127.0.0.1:8000 ；停止服务：.venv/bin/optilab down</pre>
+              </div>
+            </div>
+          </div>
+
+          <div role="tabpanel" id="panel-win" aria-labelledby="tab-win" hidden>
+            <div class="tabpanel-inner">
+              <h4>1. 首次安装（若策略拦截 <code>npm.ps1</code> 请使用 <code>npm.cmd</code>）</h4>
+              <div class="code-box">
+                <button type="button" class="copy-btn" data-copy-target="cmd-win-install">复制</button>
+                <pre id="cmd-win-install">uv venv
+uv pip install --torch-backend=cpu -e '.[dev]'
+npm.cmd --prefix frontend ci</pre>
+              </div>
+              <h4>2. 启动单端口工作台并自检（或运行 <code>.\scripts\dev.ps1</code> 启用前端热更新）</h4>
+              <div class="code-box">
+                <button type="button" class="copy-btn" data-copy-target="cmd-win-up">复制</button>
+                <pre id="cmd-win-up">.\.venv\Scripts\optilab.exe up --build-ui
+.\.venv\Scripts\optilab.exe doctor
+# 打开 http://127.0.0.1:8000 ；停止服务：.\.venv\Scripts\optilab.exe down</pre>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="notice">
+          <strong>注意：</strong>OptiLab 默认仅监听 <code>127.0.0.1</code> 且不含应用级鉴权，请勿直接暴露至公网。多实例或测试请使用 <code>--data-dir &lt;PATH&gt;</code> 隔离工程目录。
+        </div>
+      </section>
+
+      <!-- Workflow & Shortcuts -->
+      <section id="workflow" aria-labelledby="workflow-title">
+        <h2 id="workflow-title">三阶段工作流与 2D 原理图快捷键</h2>
+        <p class="section-lead">浏览器打开后，可在左上角随时切换阶段；非 <code>design</code> 阶段会自动锁定名义几何防止误拖。</p>
+
+        <div class="grid-3">
+          <article class="card">
+            <span class="tag tag-accent">Stage 1 · design</span>
+            <h3>名义光路设计</h3>
+            <p>放置/拖拽元件，建立共轴、间距、钉住、台面吸附与反射约束，实时查看 SVD 剩余自由度与束腰包络。</p>
+          </article>
+          <article class="card">
+            <span class="tag tag-warn">Stage 2 · align</span>
+            <h3>搭建误差与分诊</h3>
+            <p>锁定名义位姿，仅编辑正交 <code>error_spec</code>（<code>dx/dy/dz/tilt</code>），由分诊引擎区分人工旋钮调整与 SLM 光栅补偿。</p>
+          </article>
+          <article class="card">
+            <span class="tag tag-ok">Stage 3 · live</span>
+            <h3>虚实闭环联调</h3>
+            <p>支持 <code>virtual_rig</code> 盲测、<code>local_driver</code> 同进程直连或 <code>external_stream</code> 跨环境推帧，完成探针反演与波前合成。</p>
+          </article>
+        </div>
+
+        <div class="table-wrapper responsive-table" tabindex="0" role="region" aria-labelledby="cap-shortcuts">
+          <table>
+            <caption id="cap-shortcuts">2D 原理图常用快捷键</caption>
+            <thead>
+              <tr>
+                <th>快捷键</th>
+                <th>适用阶段</th>
+                <th>作用说明</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <th><kbd>V</kbd> / <kbd>Esc</kbd></th>
+                <td data-label="适用阶段">全部阶段</td>
+                <td data-label="作用说明">切换回选择工具 / 取消当前绘制</td>
+              </tr>
+              <tr>
+                <th><kbd>W</kbd> / <kbd>D</kbd> / <kbd>M</kbd></th>
+                <td data-label="适用阶段"><code>design</code></td>
+                <td data-label="作用说明">依次启用「共轴」「轴向间距」「反射定律」约束工具</td>
+              </tr>
+              <tr>
+                <th><kbd>F</kbd> / <kbd>Space</kbd></th>
+                <td data-label="适用阶段">全部阶段</td>
+                <td data-label="作用说明">居中适配整条光路（含逸出光线）/ 按住平移画布</td>
+              </tr>
+              <tr>
+                <th><kbd>R</kbd> / <kbd>P</kbd> / <kbd>L</kbd></th>
+                <td data-label="适用阶段"><code>design</code></td>
+                <td data-label="作用说明">旋转元件或预置角 / 钉住 XY 坐标 / 锁定全部 6-DoF 位姿</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- CLI & Exit Codes -->
+      <section id="cli" aria-labelledby="cli-title">
+        <h2 id="cli-title"><code>optilab</code> CLI 与语义化退出码</h2>
+        <p class="section-lead">所有子命令均支持 <code>--json</code> 输出与 <code>OPTILAB_URL</code> 覆盖；大数组与相机图像落盘为文件，不撑爆上下文。</p>
+
+        <div class="grid-2">
+          <div class="table-wrapper responsive-table" tabindex="0" role="region" aria-labelledby="cap-cli">
+            <table>
+              <caption id="cap-cli">核心命令族</caption>
+              <thead>
+                <tr>
+                  <th>命令</th>
+                  <th>用途</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <th><code>optilab digest</code></th>
+                  <td data-label="用途">查看当前阶段的压缩摘要、收敛与告警</td>
+                </tr>
+                <tr>
+                  <th><code>optilab diff --since N</code></th>
+                  <td data-label="用途">查看人机协同中从修订 N 以来的语义变更</td>
+                </tr>
+                <tr>
+                  <th><code>optilab apply --dry-run</code></th>
+                  <td data-label="用途">原子事务预校验（支持 <code>--expected-revision</code>）</td>
+                </tr>
+                <tr>
+                  <th><code>optilab eval run ... --gate</code></th>
+                  <td data-label="用途">运行内置或自注册只读物理评估器</td>
+                </tr>
+                <tr>
+                  <th><code>optilab hw selftest</code></th>
+                  <td data-label="用途">校验 SLM/相机驱动形状、曝光锁与同步响应</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="table-wrapper responsive-table" tabindex="0" role="region" aria-labelledby="cap-exit">
+            <table>
+              <caption id="cap-exit">语义退出码（<code>0..5</code>）</caption>
+              <thead>
+                <tr>
+                  <th>退出码</th>
+                  <th>含义与建议动作</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <th><code>0</code></th>
+                  <td data-label="含义与建议动作">成功执行</td>
+                </tr>
+                <tr>
+                  <th><code>1</code></th>
+                  <td data-label="含义与建议动作">服务端不可达或通用传输错误（跑 <code>optilab doctor</code>）</td>
+                </tr>
+                <tr>
+                  <th><code>2</code></th>
+                  <td data-label="含义与建议动作">参数校验 / 阶段冻结 / <code>eval --gate</code> 未通过</td>
+                </tr>
+                <tr>
+                  <th><code>3</code></th>
+                  <td data-label="含义与建议动作"><code>SaturationError</code> 物理过曝拦截，需 <code>escalate</code> 请人加衰减片</td>
+                </tr>
+                <tr>
+                  <th><code>4</code></th>
+                  <td data-label="含义与建议动作">硬件未就绪、帧未同步或 <code>hw selftest</code> 未通过</td>
+                </tr>
+                <tr>
+                  <th><code>5</code></th>
+                  <td data-label="含义与建议动作"><code>expected_revision</code> 并发冲突，先 <code>diff</code> 再重试</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Docs Map -->
+      <section id="docs" aria-labelledby="docs-title">
+        <h2 id="docs-title">文档导航</h2>
+        <div class="grid-3">
+          <a class="card" href="./docs/JOIN.md">
+            <span class="tag tag-accent">Agent 接入</span>
+            <h3>docs/JOIN.md</h3>
+            <p>外部 Agent 部署、使用、物理不变量与 Windows 实机决策树（服务端同步托管于 <code>GET /JOIN.md</code>）。</p>
+          </a>
+          <a class="card" href="./docs/ARCHITECTURE_AND_TECH_STACK.md">
+            <span class="tag">原理与选型</span>
+            <h3>ARCHITECTURE_AND_TECH_STACK.md</h3>
+            <p>SE(3) 李代数求解、ABCD/q、BL-ASM 衍射、STE SLM 模型与三阶段架构说明。</p>
+          </a>
+          <a class="card" href="./docs/HARDWARE_ABSTRACTION_AND_WINDOWS_GUIDE.md">
+            <span class="tag">实机指南</span>
+            <h3>HARDWARE_ABSTRACTION_AND_WINDOWS_GUIDE.md</h3>
+            <p><code>local_driver</code> / <code>external_stream</code> 适配模板、<code>setup.npz</code> 标定与实测避坑准则。</p>
+          </a>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <span>OptiLab · Optical Bench CAD &amp; Differentiable Digital Twin</span>
+      <span class="sr-only" aria-live="polite" id="copy-live"></span>
+      <span>本地使用请勿暴露至公网 · <a href="./docs/HANDOFF.md">工程交接与 API 清单</a></span>
+    </footer>
+
+    <script src="./app.js" defer></script>
+  </body>
+</html>
