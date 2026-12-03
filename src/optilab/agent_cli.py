@@ -731,7 +731,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_up.add_argument("--build-ui", action="store_true", help="Build frontend/dist before starting for single-port UI")
     p_up.add_argument("--no-ui", action="store_true", help="Disable static UI serving")
     p_up.add_argument("--cpu", action="store_true", help="Force CPU torch execution (CUDA_VISIBLE_DEVICES='')")
-    p_up.add_argument("--wait-sec", type=float, default=25.0)
+    p_up.add_argument("--wait-sec", type=float, default=45.0)
 
     p_down = sub.add_parser("down", help="Stop a background OptiLab server started by `optilab up`", parents=[common])
     p_down.add_argument("--port", type=int, default=int(os.environ.get("OPTILAB_API_PORT", "8000")))
