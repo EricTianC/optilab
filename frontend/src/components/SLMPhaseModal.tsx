@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import type { InstrumentNodeDTO, PhaseLayerDTO, PhaseLayerKind, SLMPreviewDTO } from "../domain/types";
 import { useOpticalBenchStore } from "../store/useOpticalBenchStore";
+import { ModalDialog } from "./ModalDialog";
 
 function SLMPreviewCanvas({
   wrapped,
@@ -174,319 +175,263 @@ export const SLMPhaseModal: React.FC<{
   };
 
   return (
-    <div
-      style={{
-        position: "fixed",
-        inset: 0,
-        background: "rgba(15, 23, 42, 0.42)",
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "center",
-        zIndex: 60,
-      }}
-      onClick={onClose}
+    <ModalDialog
+      open
+      title={`SLM 相位编辑器 · ${node.id}`}
+      width={820}
+      onClose={onClose}
+      headerActions={
+        <>
+          <button type="button" className="ui-btn" onClick={() => imgUploadRef.current?.click()}>
+            导入灰度图
+          </button>
+          <input
+            ref={imgUploadRef}
+            type="file"
+            accept="image/*"
+            style={{ display: "none" }}
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (f) handleUploadImage(f);
+              e.target.value = "";
+            }}
+          />
+          <a
+            href={`${apiBaseUrl}/api/v1/session/slm/${encodeURIComponent(node.id)}/export.png`}
+            download={`${node.id}.png`}
+            className="ui-btn"
+            data-active="true"
+            style={{ textDecoration: "none" }}
+          >
+            导出 1:1 PNG
+          </a>
+        </>
+      }
     >
-      <div
-        onClick={(e) => e.stopPropagation()}
-        style={{
-          width: 820,
-          maxWidth: "95vw",
-          background: "#ffffff",
-          borderRadius: 8,
-          border: "1px solid #cbd5e1",
-          boxShadow: "0 20px 48px rgba(15, 23, 42, 0.22)",
-          padding: 16,
-          display: "flex",
-          flexDirection: "column",
-          gap: 12,
-        }}
-      >
-        {/* Header */}
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-          <div>
-            <div style={{ fontSize: 14, fontWeight: 700, color: "#0f172a" }}>
-              SLM 相位加载编辑器 · {node.id}
-            </div>
-            <div style={{ fontSize: 11, color: "#64748b" }}>
-              {node.geometry_mode === "reflective" ? "反射式 LCoS" : "透射式"} ·{" "}
-              {node.modulation_mode === "amplitude" ? "振幅调制 [0,1]" : "纯相位调制 [0,2π)"} ·{" "}
-              {Math.round(node.params.res_x ?? 512)}×{Math.round(node.params.res_y ?? 512)} px ({node.params.pixel_pitch_um ?? 8} μm)
-            </div>
+      <div className="tabular" style={{ fontSize: 11, color: "var(--text-muted)", marginTop: -4 }}>
+        {node.geometry_mode === "reflective" ? "反射式 LCoS" : "透射式"} ·{" "}
+        {node.modulation_mode === "amplitude" ? "振幅 [0,1]" : "相位 [0,2π)"} ·{" "}
+        {Math.round(node.params.res_x ?? 512)}×{Math.round(node.params.res_y ?? 512)} px ({node.params.pixel_pitch_um ?? 8} μm)
+      </div>
+
+      {/* 3-Column Body */}
+      <div style={{ display: "flex", gap: 14, alignItems: "flex-start" }}>
+        {/* Left: Layer Stack */}
+        <div style={{ width: 220, display: "flex", flexDirection: "column", gap: 8 }}>
+          <div style={{ fontSize: 11, fontWeight: 700, color: "var(--text-secondary)" }}>叠加图层 ({layers.length})</div>
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 4 }}>
+            {(["grating", "lens", "vortex", "zernike"] as const).map((k) => (
+              <button
+                key={k}
+                type="button"
+                className="ui-btn"
+                onClick={() => addLayer(k)}
+                style={{ justifyContent: "flex-start" }}
+              >
+                + {LAYER_LABELS[k]}
+              </button>
+            ))}
           </div>
-          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-            <button
-              onClick={() => imgUploadRef.current?.click()}
-              style={{ padding: "4px 9px", borderRadius: 4, border: "1px solid #cbd5e1", background: "#f8fafc", fontSize: 11.5, cursor: "pointer" }}
-            >
-              导入灰度图
-            </button>
-            <input
-              ref={imgUploadRef}
-              type="file"
-              accept="image/*"
-              style={{ display: "none" }}
-              onChange={(e) => {
-                const f = e.target.files?.[0];
-                if (f) handleUploadImage(f);
-                e.target.value = "";
-              }}
-            />
-            <a
-              href={`${apiBaseUrl}/api/v1/session/slm/${encodeURIComponent(node.id)}/export.png`}
-              download={`${node.id}.png`}
-              style={{
-                padding: "4px 9px",
-                borderRadius: 4,
-                border: "1px solid #93c5fd",
-                background: "#eff6ff",
-                color: "#1d4ed8",
-                fontWeight: 600,
-                fontSize: 11.5,
-                textDecoration: "none",
-              }}
-            >
-              导出 1:1 PNG
-            </a>
-            <button
-              onClick={onClose}
-              style={{ padding: "4px 10px", borderRadius: 4, border: "1px solid #cbd5e1", background: "#ffffff", fontSize: 11.5, fontWeight: 600, cursor: "pointer" }}
-            >
-              关闭
-            </button>
+
+          <div className="optilab-scroll" style={{ display: "flex", flexDirection: "column", gap: 4, maxHeight: 220, overflowY: "auto" }}>
+            {layers.length === 0 && (
+              <div style={{ fontSize: 11, color: "var(--text-muted)", padding: 8, border: "1px dashed var(--border-strong)", borderRadius: 5 }}>
+                暂无图层 (0 rad)
+              </div>
+            )}
+            {layers.map((l) => {
+              const isSel = selectedLayer?.id === l.id;
+              return (
+                <div
+                  key={l.id}
+                  className="constraint-row"
+                  data-selected={isSel}
+                  data-enabled={l.enabled}
+                >
+                  <input
+                    type="checkbox"
+                    aria-label={`启用图层 ${LAYER_LABELS[l.kind]}`}
+                    checked={l.enabled}
+                    onChange={() =>
+                      commitLayers(layers.map((it) => (it.id === l.id ? { ...it, enabled: !it.enabled } : it)))
+                    }
+                  />
+                  <button
+                    type="button"
+                    className="constraint-row-btn"
+                    onClick={() => setSelectedLayerId(l.id)}
+                  >
+                    <span className="constraint-text">{LAYER_LABELS[l.kind]}</span>
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="删除图层"
+                    onClick={() => commitLayers(layers.filter((it) => it.id !== l.id))}
+                    style={{ border: "none", background: "transparent", color: "var(--danger)", cursor: "pointer", fontSize: 11 }}
+                  >
+                    ✕
+                  </button>
+                </div>
+              );
+            })}
           </div>
         </div>
 
-        {/* 3-Column Body */}
-        <div style={{ display: "flex", gap: 14, alignItems: "flex-start" }}>
-          {/* Left: Layer Stack */}
-          <div style={{ width: 225, display: "flex", flexDirection: "column", gap: 8 }}>
-            <div style={{ fontSize: 11, fontWeight: 700, color: "#475569" }}>相位叠加图层 ({layers.length})</div>
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 4 }}>
-              {(["grating", "lens", "vortex", "zernike"] as const).map((k) => (
-                <button
-                  key={k}
-                  onClick={() => addLayer(k)}
-                  style={{
-                    padding: "4px 6px",
-                    borderRadius: 4,
-                    border: "1px solid #cbd5e1",
-                    background: "#f8fafc",
-                    fontSize: 11,
-                    cursor: "pointer",
-                    textAlign: "left",
-                  }}
-                >
-                  + {LAYER_LABELS[k]}
-                </button>
-              ))}
-            </div>
-
-            <div style={{ display: "flex", flexDirection: "column", gap: 4, maxHeight: 220, overflowY: "auto" }}>
-              {layers.length === 0 && (
-                <div style={{ fontSize: 11, color: "#94a3b8", padding: 8, border: "1px dashed #cbd5e1", borderRadius: 4 }}>
-                  暂无图层（当前为 0 rad 平坦波前）。点击上方按钮添加图层或使用 Python `slm.set_phase()`。
-                </div>
-              )}
-              {layers.map((l) => {
-                const isSel = selectedLayer?.id === l.id;
-                return (
-                  <div
-                    key={l.id}
-                    onClick={() => setSelectedLayerId(l.id)}
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      padding: "5px 7px",
-                      borderRadius: 4,
-                      border: `1px solid ${isSel ? "#2563eb" : "#e2e8f0"}`,
-                      background: isSel ? "#eff6ff" : "#ffffff",
-                      fontSize: 11.5,
-                      cursor: "pointer",
-                    }}
-                  >
-                    <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
-                      <input
-                        type="checkbox"
-                        checked={l.enabled}
-                        onClick={(e) => e.stopPropagation()}
-                        onChange={() =>
-                          commitLayers(layers.map((it) => (it.id === l.id ? { ...it, enabled: !it.enabled } : it)))
-                        }
-                      />
-                      <span style={{ fontWeight: 600, color: l.enabled ? "#0f172a" : "#94a3b8" }}>
-                        {LAYER_LABELS[l.kind]}
-                      </span>
-                    </label>
-                    <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        commitLayers(layers.filter((it) => it.id !== l.id));
-                      }}
-                      style={{ border: "none", background: "transparent", color: "#dc2626", cursor: "pointer", fontSize: 11 }}
-                    >
-                      ✕
-                    </button>
-                  </div>
-                );
-              })}
+        {/* Center: 2D Synthesized Pattern + Hover Readout */}
+        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+            <span style={{ fontSize: 11, fontWeight: 600, color: "var(--text-secondary)" }}>合成包裹图 (64×64)</span>
+            <div style={{ display: "flex", gap: 6, alignItems: "center", fontSize: 11 }}>
+              <label style={{ display: "flex", alignItems: "center", gap: 3, cursor: "pointer", color: "var(--text-secondary)" }}>
+                <input type="checkbox" checked={showGrid} onChange={(e) => setShowGrid(e.target.checked)} />
+                <span>网格</span>
+              </label>
+              <button
+                type="button"
+                className="ui-btn"
+                style={{ height: 22 }}
+                onClick={() => setColormap(colormap === "twilight" ? "gray" : "twilight")}
+              >
+                {colormap === "twilight" ? "灰度" : "相位色"}
+              </button>
             </div>
           </div>
-
-          {/* Center: 2D Synthesized Pattern + Hover Readout */}
-          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <span style={{ fontSize: 11, fontWeight: 600, color: "#475569" }}>合成包裹图 (64×64 ROI)</span>
-              <div style={{ display: "flex", gap: 6, alignItems: "center", fontSize: 11 }}>
-                <label style={{ display: "flex", alignItems: "center", gap: 3, cursor: "pointer" }}>
-                  <input type="checkbox" checked={showGrid} onChange={(e) => setShowGrid(e.target.checked)} />
-                  <span>辅助线</span>
-                </label>
-                <button
-                  onClick={() => setColormap(colormap === "twilight" ? "gray" : "twilight")}
-                  style={{ padding: "2px 7px", borderRadius: 4, border: "1px solid #cbd5e1", background: "#f8fafc", fontSize: 10.5, cursor: "pointer" }}
-                >
-                  {colormap === "twilight" ? "切灰度" : "切相位色"}
-                </button>
-              </div>
-            </div>
-            {preview ? (
-              <SLMPreviewCanvas
-                wrapped={preview.wrapped_rad}
-                mode={preview.modulation_mode}
-                colormap={colormap}
-                showGrid={showGrid}
-                onHover={setHoverInfo}
-              />
+          {preview ? (
+            <SLMPreviewCanvas
+              wrapped={preview.wrapped_rad}
+              mode={preview.modulation_mode}
+              colormap={colormap}
+              showGrid={showGrid}
+              onHover={setHoverInfo}
+            />
+          ) : (
+            <div style={{ width: 280, height: 280, background: "var(--surface-subtle)", border: "1px solid var(--border-strong)", borderRadius: 5 }} />
+          )}
+          <div className="tabular" style={{ fontSize: 11, color: "var(--text-secondary)", height: 18 }}>
+            {hoverInfo && preview ? (
+              <span>
+                [{hoverInfo.r}, {hoverInfo.c}] ·{" "}
+                <strong style={{ color: "var(--text)" }}>{hoverInfo.val.toFixed(3)} {preview.modulation_mode === "phase" ? "rad" : ""}</strong> · 灰阶{" "}
+                {preview.quantized_levels[hoverInfo.r]?.[hoverInfo.c] ?? 0}/{preview.max_level}
+              </span>
             ) : (
-              <div style={{ width: 280, height: 280, background: "#f8fafc", border: "1px solid #cbd5e1", borderRadius: 4 }} />
+              <span style={{ color: "var(--text-muted)" }}>悬停读取单像元值</span>
             )}
-            <div style={{ fontSize: 11, color: "#334155", height: 18 }}>
-              {hoverInfo && preview ? (
-                <span>
-                  [{hoverInfo.r}, {hoverInfo.c}] · 值 ={" "}
-                  <strong>{hoverInfo.val.toFixed(3)} {preview.modulation_mode === "phase" ? "rad" : ""}</strong> · 灰阶{" "}
-                  {preview.quantized_levels[hoverInfo.r]?.[hoverInfo.c] ?? 0}/{preview.max_level}
-                </span>
-              ) : (
-                <span style={{ color: "#94a3b8" }}>悬停查看单像元弧度与量化灰阶</span>
-              )}
-            </div>
           </div>
+        </div>
 
-          {/* Right: Selected Layer Parameters + 1D Slice */}
-          <div style={{ flex: 1, display: "flex", flexDirection: "column", gap: 10 }}>
-            <div style={{ padding: 10, borderRadius: 6, background: "#f8fafc", border: "1px solid #e2e8f0", minHeight: 130 }}>
-              <div style={{ fontSize: 11.5, fontWeight: 700, color: "#0f172a", marginBottom: 6 }}>
-                {selectedLayer ? `编辑图层: ${LAYER_LABELS[selectedLayer.kind]}` : "图层参数"}
+        {/* Right: Selected Layer Parameters + 1D Slice */}
+        <div style={{ flex: 1, display: "flex", flexDirection: "column", gap: 10 }}>
+          <div className="pm-card" style={{ minHeight: 130 }}>
+            <div style={{ fontSize: 11.5, fontWeight: 700, color: "var(--text)" }}>
+              {selectedLayer ? LAYER_LABELS[selectedLayer.kind] : "图层参数"}
+            </div>
+            {selectedLayer?.kind === "grating" && (
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, fontSize: 11 }}>
+                <label style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                  <span style={{ color: "var(--text-muted)" }}>θx (mrad)</span>
+                  <input
+                    type="number"
+                    step={0.5}
+                    className="optilab-input tabular"
+                    value={Number(selectedLayer.params.tx_mrad ?? 0)}
+                    onChange={(e) => updateLayerParam(selectedLayer.id, "tx_mrad", Number(e.target.value))}
+                  />
+                </label>
+                <label style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                  <span style={{ color: "var(--text-muted)" }}>θy (mrad)</span>
+                  <input
+                    type="number"
+                    step={0.5}
+                    className="optilab-input tabular"
+                    value={Number(selectedLayer.params.ty_mrad ?? 0)}
+                    onChange={(e) => updateLayerParam(selectedLayer.id, "ty_mrad", Number(e.target.value))}
+                  />
+                </label>
               </div>
-              {selectedLayer?.kind === "grating" && (
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, fontSize: 11 }}>
-                  <label style={{ display: "flex", flexDirection: "column", gap: 2 }}>
-                    <span>X 偏转 θx (mrad)</span>
-                    <input
-                      type="number"
-                      step={0.5}
-                      value={Number(selectedLayer.params.tx_mrad ?? 0)}
-                      onChange={(e) => updateLayerParam(selectedLayer.id, "tx_mrad", Number(e.target.value))}
-                      style={{ padding: "4px 6px", border: "1px solid #cbd5e1", borderRadius: 4 }}
-                    />
-                  </label>
-                  <label style={{ display: "flex", flexDirection: "column", gap: 2 }}>
-                    <span>Y 偏转 θy (mrad)</span>
-                    <input
-                      type="number"
-                      step={0.5}
-                      value={Number(selectedLayer.params.ty_mrad ?? 0)}
-                      onChange={(e) => updateLayerParam(selectedLayer.id, "ty_mrad", Number(e.target.value))}
-                      style={{ padding: "4px 6px", border: "1px solid #cbd5e1", borderRadius: 4 }}
-                    />
-                  </label>
-                </div>
-              )}
-              {selectedLayer?.kind === "lens" && (
-                <label style={{ display: "flex", flexDirection: "column", gap: 3, fontSize: 11 }}>
-                  <span>数字透镜焦距 f_SLM (mm)</span>
-                  <input
-                    type="number"
-                    step={50}
-                    value={Number(selectedLayer.params.focal_length_mm ?? 500)}
-                    onChange={(e) => updateLayerParam(selectedLayer.id, "focal_length_mm", Number(e.target.value))}
-                    style={{ padding: "4px 6px", border: "1px solid #cbd5e1", borderRadius: 4 }}
-                  />
-                </label>
-              )}
-              {selectedLayer?.kind === "vortex" && (
-                <label style={{ display: "flex", flexDirection: "column", gap: 3, fontSize: 11 }}>
-                  <span>拓扑荷数 ℓ (Charge)</span>
-                  <input
-                    type="number"
-                    step={1}
-                    value={Number(selectedLayer.params.charge ?? 1)}
-                    onChange={(e) => updateLayerParam(selectedLayer.id, "charge", Number(e.target.value))}
-                    style={{ padding: "4px 6px", border: "1px solid #cbd5e1", borderRadius: 4 }}
-                  />
-                </label>
-              )}
-              {selectedLayer?.kind === "zernike" && (
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6, fontSize: 11 }}>
-                  {[
-                    [4, "离焦 Z4 (rad)"],
-                    [3, "斜像散 Z3 (rad)"],
-                    [5, "直像散 Z5 (rad)"],
-                    [8, "彗差 Z8 (rad)"],
-                  ].map(([idx, label]) => {
-                    const coeffs = [...((selectedLayer.params.coeffs_rad as number[] | undefined) ?? [0, 0, 0, 0, 0, 0, 0, 0, 0])];
-                    while (coeffs.length <= Number(idx)) coeffs.push(0);
-                    return (
-                      <label key={idx} style={{ display: "flex", flexDirection: "column", gap: 2 }}>
-                        <span>{label}</span>
-                        <input
-                          type="number"
-                          step={0.2}
-                          value={coeffs[Number(idx)] ?? 0}
-                          onChange={(e) => {
-                            coeffs[Number(idx)] = Number(e.target.value);
-                            updateLayerParam(selectedLayer.id, "coeffs_rad", coeffs);
-                          }}
-                          style={{ padding: "3px 6px", border: "1px solid #cbd5e1", borderRadius: 4 }}
-                        />
-                      </label>
-                    );
-                  })}
-                </div>
-              )}
-              {selectedLayer?.kind === "custom" && (
-                <div style={{ fontSize: 11, color: "#475569" }}>
-                  来源: <strong>{String(selectedLayer.params.label ?? "custom_array")}</strong>（可通过 `slm.set_phase()` 或上方“导入灰度图”替换）
-                </div>
-              )}
-            </div>
-
-            {/* 1D X-Slice SVG */}
-            {preview && (() => {
-              const wr = preview.slice_x.wrapped_rad;
-              const SW = 250;
-              const SH = 110;
-              const maxV = preview.modulation_mode === "amplitude" ? 1.0 : 2.0 * Math.PI;
-              const pts = wr
-                .map((v, i) => `${(8 + (i / Math.max(1, wr.length - 1)) * (SW - 16)).toFixed(1)},${(SH - 16 - (v / maxV) * (SH - 30)).toFixed(1)}`)
-                .join(" ");
-              return (
-                <svg width={SW} height={SH} style={{ background: "#f8fafc", border: "1px solid #cbd5e1", borderRadius: 4 }}>
-                  <polyline fill="none" stroke="#7c3aed" strokeWidth={1.6} points={pts} />
-                  <text x={8} y={12} fontSize={9.5} fill="#475569">
-                    X 中心相位剖面 · 等效偏转 [{preview.effective_tilt_mrad[0]}, {preview.effective_tilt_mrad[1]}] mrad
-                  </text>
-                  <text x={8} y={SH - 4} fontSize={9} fill="#64748b">
-                    等效数字焦距: {preview.effective_focal_mm === null ? "∞" : `${preview.effective_focal_mm} mm`}
-                  </text>
-                </svg>
-              );
-            })()}
+            )}
+            {selectedLayer?.kind === "lens" && (
+              <label style={{ display: "flex", flexDirection: "column", gap: 3, fontSize: 11 }}>
+                <span style={{ color: "var(--text-muted)" }}>f_SLM (mm)</span>
+                <input
+                  type="number"
+                  step={50}
+                  className="optilab-input tabular"
+                  value={Number(selectedLayer.params.focal_length_mm ?? 500)}
+                  onChange={(e) => updateLayerParam(selectedLayer.id, "focal_length_mm", Number(e.target.value))}
+                />
+              </label>
+            )}
+            {selectedLayer?.kind === "vortex" && (
+              <label style={{ display: "flex", flexDirection: "column", gap: 3, fontSize: 11 }}>
+                <span style={{ color: "var(--text-muted)" }}>拓扑荷 ℓ</span>
+                <input
+                  type="number"
+                  step={1}
+                  className="optilab-input tabular"
+                  value={Number(selectedLayer.params.charge ?? 1)}
+                  onChange={(e) => updateLayerParam(selectedLayer.id, "charge", Number(e.target.value))}
+                />
+              </label>
+            )}
+            {selectedLayer?.kind === "zernike" && (
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6, fontSize: 11 }}>
+                {[
+                  [4, "离焦 Z4 (rad)"],
+                  [3, "斜像散 Z3 (rad)"],
+                  [5, "直像散 Z5 (rad)"],
+                  [8, "彗差 Z8 (rad)"],
+                ].map(([idx, label]) => {
+                  const coeffs = [...((selectedLayer.params.coeffs_rad as number[] | undefined) ?? [0, 0, 0, 0, 0, 0, 0, 0, 0])];
+                  while (coeffs.length <= Number(idx)) coeffs.push(0);
+                  return (
+                    <label key={idx} style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                      <span style={{ color: "var(--text-muted)" }}>{label}</span>
+                      <input
+                        type="number"
+                        step={0.2}
+                        className="optilab-input tabular"
+                        value={coeffs[Number(idx)] ?? 0}
+                        onChange={(e) => {
+                          coeffs[Number(idx)] = Number(e.target.value);
+                          updateLayerParam(selectedLayer.id, "coeffs_rad", coeffs);
+                        }}
+                      />
+                    </label>
+                  );
+                })}
+              </div>
+            )}
+            {selectedLayer?.kind === "custom" && (
+              <div style={{ fontSize: 11, color: "var(--text-secondary)" }}>
+                来源: <strong style={{ color: "var(--text)" }}>{String(selectedLayer.params.label ?? "custom_array")}</strong>
+              </div>
+            )}
           </div>
+
+          {/* 1D X-Slice SVG */}
+          {preview && (() => {
+            const wr = preview.slice_x.wrapped_rad;
+            const SW = 250;
+            const SH = 110;
+            const maxV = preview.modulation_mode === "amplitude" ? 1.0 : 2.0 * Math.PI;
+            const pts = wr
+              .map((v, i) => `${(8 + (i / Math.max(1, wr.length - 1)) * (SW - 16)).toFixed(1)},${(SH - 16 - (v / maxV) * (SH - 30)).toFixed(1)}`)
+              .join(" ");
+            return (
+              <svg width={SW} height={SH} style={{ background: "var(--surface-subtle)", border: "1px solid var(--border)", borderRadius: 6 }}>
+                <polyline fill="none" stroke="#8b5cf6" strokeWidth={1.6} points={pts} />
+                <text x={8} y={13} fontSize={9.5} fill="var(--text-secondary)">
+                  X 剖面 · 偏转 [{preview.effective_tilt_mrad[0]}, {preview.effective_tilt_mrad[1]}] mrad
+                </text>
+                <text x={8} y={SH - 4} fontSize={9} fill="var(--text-muted)">
+                  等效焦距: {preview.effective_focal_mm === null ? "∞" : `${preview.effective_focal_mm} mm`}
+                </text>
+              </svg>
+            );
+          })()}
         </div>
       </div>
-    </div>
+    </ModalDialog>
   );
 };

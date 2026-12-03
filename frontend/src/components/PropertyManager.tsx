@@ -1,19 +1,20 @@
 import React, { useEffect, useState } from "react";
-import { describeConstraint } from "../domain/commands";
+import { constraintTypeLabel, describeConstraint } from "../domain/commands";
 import { COMPONENT_REGISTRY, getNodePorts, isLensKind } from "../domain/registry";
-import type { SLMGeometryMode, SLMModulationMode } from "../domain/types";
+import type { ConstraintSpecDTO, SLMGeometryMode, SLMModulationMode } from "../domain/types";
 import { useOpticalBenchStore } from "../store/useOpticalBenchStore";
 import { DesignAlignmentPanel } from "./DesignAlignmentPanel";
 import { SLMPhaseModal } from "./SLMPhaseModal";
 const inputStyle: React.CSSProperties = {
   width: "100%",
   minWidth: 0,
-  background: "#ffffff",
-  border: "1px solid #cbd5e1",
-  color: "#0f172a",
-  borderRadius: 4,
+  background: "var(--surface)",
+  border: "1px solid var(--border-strong)",
+  color: "var(--text)",
+  borderRadius: 5,
   padding: "4px 6px",
-  fontSize: 12,
+  fontSize: 11.5,
+  fontVariantNumeric: "tabular-nums",
 };
 
 function NumericDraftInput({
@@ -102,23 +103,32 @@ function NumericDraftInput({
   );
 }
 
-export const PropertyManager: React.FC = () => {
+export const PropertyManager: React.FC<{ width?: number }> = ({ width = 244 }) => {
   const {
     workflowStage,
     project,
     projectId,
+    segments,
     selectedNodeId,
+    selectedNodeIds,
     selectedConstraintId,
     solveReport,
     slmPreviews,
+    selectNode,
     updateNodePose,
     updateNodeFixed,
     updateNodeParam,
     updateNodeErrorSpec,
     updateSlmConfig,
     removeComponent,
+    removeComponents,
+    rotateSelectedNodes,
+    updateBench,
+    addPositionPinConstraint,
     updateConstraintDistance,
     updateConstraintBendAngle,
+    updateConstraintTablePlane,
+    updateConstraintPositionPin,
     toggleConstraintEnabled,
     removeConstraint,
   } = useOpticalBenchStore();
@@ -134,113 +144,133 @@ export const PropertyManager: React.FC = () => {
     }
   }, [workflowStage]);
 
-  const selectedNode = project.nodes.find((n) => n.id === selectedNodeId) ?? null;
+  const selectedNodes = project.nodes.filter((n) => selectedNodeIds.includes(n.id));
+  const isMultiSelect = selectedNodes.length > 1;
+  const selectedNode = !isMultiSelect ? (project.nodes.find((n) => n.id === selectedNodeId) ?? null) : null;
   const selectedConstraint = project.constraints.find((c) => c.id === selectedConstraintId) ?? null;
+  const selectedNodePin = selectedNode
+    ? project.constraints.find((c) => c.type === "position_pin" && c.node_id === selectedNode.id) ?? null
+    : null;
+
+  const estimateCurrentBendAngleDeg = (
+    c: Extract<ConstraintSpecDTO, { type: "mirror_reflection" }>
+  ): number => {
+    const seg = segments.find((s) => s.to_node_id === c.mirror_node && s.from_node_id === c.in_node);
+    if (seg && Number.isFinite(seg.incidence_angle_rad)) {
+      const incDeg = Math.min(89.5, Math.max(0.5, (seg.incidence_angle_rad * 180) / Math.PI));
+      return Number((180 - 2 * incDeg).toFixed(1));
+    }
+    const nIn = project.nodes.find((n) => n.id === c.in_node);
+    const nMir = project.nodes.find((n) => n.id === c.mirror_node);
+    const nOut = project.nodes.find((n) => n.id === c.out_node);
+    if (nIn && nMir && nOut) {
+      const ax = nMir.pose.x - nIn.pose.x;
+      const ay = nMir.pose.y - nIn.pose.y;
+      const bx = nOut.pose.x - nMir.pose.x;
+      const by = nOut.pose.y - nMir.pose.y;
+      const na = Math.hypot(ax, ay);
+      const nb = Math.hypot(bx, by);
+      if (na > 1e-6 && nb > 1e-6) {
+        const cosB = Math.max(-1, Math.min(1, (ax * bx + ay * by) / (na * nb)));
+        const bend = (Math.acos(cosB) * 180) / Math.PI;
+        if (bend > 0.5 && bend < 179.5) return Number(bend.toFixed(1));
+      }
+    }
+    return 90.0;
+  };
 
   return (
     <>
       <aside
+      className="dock-aside optilab-scroll"
       style={{
-        width: "clamp(195px, 20vw, 260px)",
-        flexShrink: 0,
-        background: "#ffffff",
-        borderLeft: "1px solid #cbd5e1",
-        display: "flex",
-        flexDirection: "column",
-        overflowY: "auto",
+        width,
+        borderLeft: "1px solid var(--border)",
       }}
     >
-      <div
-        style={{
-          padding: "8px 12px",
-          borderBottom: "1px solid #e2e8f0",
-          fontSize: 11,
-          fontWeight: 700,
-          color: "#475569",
-          letterSpacing: "0.04em",
-          textTransform: "uppercase",
-          background: "#f8fafc",
-        }}
-      >
-        PropertyManager · 属性检查器
+      <div className="dock-header">
+        属性检查器
       </div>
 
       {selectedNode ? (
         <div style={{ padding: 10, display: "flex", flexDirection: "column", gap: 8 }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
             <div>
-              <div style={{ fontSize: 14, fontWeight: 700, color: "#0f172a" }}>{selectedNode.id}</div>
-              <div style={{ fontSize: 11, color: "#64748b" }}>
+              <div style={{ fontSize: 13.5, fontWeight: 700, color: "var(--text)" }}>{selectedNode.id}</div>
+              <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
                 {COMPONENT_REGISTRY[selectedNode.kind].label}
               </div>
             </div>
             {!isGeometryFrozen && (
               <button
+                type="button"
+                className="ui-btn-danger"
                 onClick={() => removeComponent(selectedNode.id)}
-                style={{
-                  padding: "4px 8px",
-                  fontSize: 11,
-                  borderRadius: 4,
-                  border: "1px solid #fecaca",
-                  background: "#fef2f2",
-                  color: "#dc2626",
-                  cursor: "pointer",
-                }}
               >
                 删除
               </button>
             )}
           </div>
 
-          <label
-            style={{
-              display: "flex",
-              alignItems: "center",
-              gap: 8,
-              padding: "5px 8px",
-              borderRadius: 4,
-              background: "#f8fafc",
-              border: "1px solid #e2e8f0",
-              fontSize: 12,
-              cursor: "pointer",
-            }}
-          >
-            <input
-              type="checkbox"
-              checked={selectedNode.fixed}
-              disabled={isGeometryFrozen}
-              onChange={(e) => updateNodeFixed(selectedNode.id, e.target.checked)}
-            />
-            <span>固定基准位姿 (Fixed Ground)</span>
-          </label>
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
+            <label className="pm-toggle" data-disabled={isGeometryFrozen}>
+              <span>固定 6 DoF</span>
+              <input
+                type="checkbox"
+                checked={selectedNode.fixed}
+                disabled={isGeometryFrozen}
+                onChange={(e) => updateNodeFixed(selectedNode.id, e.target.checked)}
+              />
+            </label>
+            <label className="pm-toggle" data-disabled={isGeometryFrozen || selectedNode.fixed}>
+              <span>锁定 XY</span>
+              <input
+                type="checkbox"
+                checked={Boolean(selectedNodePin?.enabled)}
+                disabled={isGeometryFrozen || selectedNode.fixed}
+                onChange={(e) => {
+                  if (e.target.checked) {
+                    if (selectedNodePin) {
+                      toggleConstraintEnabled(selectedNodePin.id);
+                    } else {
+                      addPositionPinConstraint(selectedNode.id, selectedNode.pose.x, selectedNode.pose.y);
+                    }
+                  } else if (selectedNodePin) {
+                    removeConstraint(selectedNodePin.id);
+                  }
+                }}
+              />
+            </label>
+          </div>
 
           <div>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
-              <span style={{ fontSize: 11, fontWeight: 600, color: "#475569" }}>
-                台面位姿 (2D){" "}
+              <span style={{ fontSize: 11, fontWeight: 600, color: "var(--text-secondary)" }}>
+                台面位姿{" "}
                 {isGeometryFrozen && (
-                  <span style={{ color: "#b45309", fontSize: 10, fontWeight: 700 }}>· 名义孔位已锁定</span>
+                  <span style={{ color: "var(--warn)", fontSize: 10, fontWeight: 700 }}>· 已锁定</span>
                 )}
               </span>
               <button
                 type="button"
                 onClick={() => setShow3dPose(!show3dPose)}
+                className="tabular"
                 style={{
                   border: "none",
                   background: "transparent",
                   padding: 0,
                   fontSize: 10.5,
-                  color: "#64748b",
+                  color: "var(--text-muted)",
                   cursor: "pointer",
                 }}
               >
-                {show3dPose ? "▾ 收起 3D" : `▸ 3D Z=${selectedNode.pose.z.toFixed(0)}`}
+                {show3dPose ? "▾ 收起 3D" : `▸ Z=${selectedNode.pose.z.toFixed(0)}`}
               </button>
             </div>
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 5 }}>
               {(["x", "y"] as const).map((axis) => (
                 <label key={axis} style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
-                  <span style={{ fontSize: 10.5, color: "#64748b" }}>{axis.toUpperCase()}</span>
+                  <span style={{ fontSize: 10, color: "var(--text-muted)" }}>{axis.toUpperCase()}</span>
                   <NumericDraftInput
                     key={`${selectedNode.id}-${axis}`}
                     ariaLabel={`${selectedNode.id}-${axis}`}
@@ -249,13 +279,13 @@ export const PropertyManager: React.FC = () => {
                     onCommit={(num) => updateNodePose(selectedNode.id, { [axis]: num })}
                     style={{
                       ...inputStyle,
-                      background: selectedNode.fixed || isGeometryFrozen ? "#f1f5f9" : "#ffffff",
+                      background: selectedNode.fixed || isGeometryFrozen ? "var(--surface-subtle)" : "var(--surface)",
                     }}
                   />
                 </label>
               ))}
               <label style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
-                <span style={{ fontSize: 10.5, color: "#64748b" }}>RZ (°)</span>
+                <span style={{ fontSize: 10, color: "var(--text-muted)" }}>RZ (°)</span>
                 <NumericDraftInput
                   key={`${selectedNode.id}-rz`}
                   ariaLabel={`${selectedNode.id}-rz`}
@@ -266,7 +296,7 @@ export const PropertyManager: React.FC = () => {
                   }
                   style={{
                     ...inputStyle,
-                    background: selectedNode.fixed || isGeometryFrozen ? "#f1f5f9" : "#ffffff",
+                    background: selectedNode.fixed || isGeometryFrozen ? "var(--surface-subtle)" : "var(--surface)",
                   }}
                 />
               </label>
@@ -274,7 +304,7 @@ export const PropertyManager: React.FC = () => {
             {show3dPose && (
               <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 5, marginTop: 6 }}>
                 <label style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
-                  <span style={{ fontSize: 10.5, color: "#64748b" }}>Z (mm)</span>
+                  <span style={{ fontSize: 10, color: "var(--text-muted)" }}>Z (mm)</span>
                   <NumericDraftInput
                     key={`${selectedNode.id}-z`}
                     ariaLabel={`${selectedNode.id}-z`}
@@ -283,13 +313,13 @@ export const PropertyManager: React.FC = () => {
                     onCommit={(num) => updateNodePose(selectedNode.id, { z: num })}
                     style={{
                       ...inputStyle,
-                      background: selectedNode.fixed || isGeometryFrozen ? "#f1f5f9" : "#ffffff",
+                      background: selectedNode.fixed || isGeometryFrozen ? "var(--surface-subtle)" : "var(--surface)",
                     }}
                   />
                 </label>
                 {(["rx", "ry"] as const).map((rot) => (
                   <label key={rot} style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
-                    <span style={{ fontSize: 10.5, color: "#64748b" }}>{rot.toUpperCase()} (°)</span>
+                    <span style={{ fontSize: 10, color: "var(--text-muted)" }}>{rot.toUpperCase()} (°)</span>
                     <NumericDraftInput
                       key={`${selectedNode.id}-${rot}`}
                       ariaLabel={`${selectedNode.id}-${rot}`}
@@ -300,7 +330,7 @@ export const PropertyManager: React.FC = () => {
                       }
                       style={{
                         ...inputStyle,
-                        background: selectedNode.fixed || isGeometryFrozen ? "#f1f5f9" : "#ffffff",
+                        background: selectedNode.fixed || isGeometryFrozen ? "var(--surface-subtle)" : "var(--surface)",
                       }}
                     />
                   </label>
@@ -310,31 +340,31 @@ export const PropertyManager: React.FC = () => {
           </div>
 
           {selectedNode.kind === "slm" && (
-            <div style={{ display: "flex", flexDirection: "column", gap: 6, padding: "6px 8px", borderRadius: 6, background: "#faf5ff", border: "1px solid #e9d5ff" }}>
+            <div className="pm-card">
               <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
                 <label style={{ display: "flex", flexDirection: "column", gap: 2, fontSize: 10.5 }}>
-                  <span style={{ color: "#6b21a8", fontWeight: 600 }}>光路形态</span>
+                  <span style={{ color: "var(--text-muted)", fontWeight: 600 }}>光路形态</span>
                   <select
                     aria-label={`${selectedNode.id}-geometry_mode`}
+                    className="optilab-select"
                     value={selectedNode.geometry_mode ?? "transmissive"}
                     onChange={(e) =>
                       updateSlmConfig(selectedNode.id, { geometry_mode: e.target.value as SLMGeometryMode })
                     }
-                    style={{ padding: "3px 4px", borderRadius: 4, border: "1px solid #d8b4fe", fontSize: 11, background: "#ffffff" }}
                   >
                     <option value="transmissive">透射式</option>
                     <option value="reflective">反射式 LCoS</option>
                   </select>
                 </label>
                 <label style={{ display: "flex", flexDirection: "column", gap: 2, fontSize: 10.5 }}>
-                  <span style={{ color: "#6b21a8", fontWeight: 600 }}>调制模式</span>
+                  <span style={{ color: "var(--text-muted)", fontWeight: 600 }}>调制模式</span>
                   <select
                     aria-label={`${selectedNode.id}-modulation_mode`}
+                    className="optilab-select"
                     value={selectedNode.modulation_mode ?? "phase"}
                     onChange={(e) =>
                       updateSlmConfig(selectedNode.id, { modulation_mode: e.target.value as SLMModulationMode })
                     }
-                    style={{ padding: "3px 4px", borderRadius: 4, border: "1px solid #d8b4fe", fontSize: 11, background: "#ffffff" }}
                   >
                     <option value="phase">纯相位</option>
                     <option value="amplitude">振幅型</option>
@@ -346,8 +376,8 @@ export const PropertyManager: React.FC = () => {
                 onClick={() => setShowSlmModal(true)}
                 style={{
                   width: "100%",
-                  padding: "5px 8px",
-                  borderRadius: 4,
+                  height: 26,
+                  borderRadius: 5,
                   border: "none",
                   background: "#7c3aed",
                   color: "#ffffff",
@@ -356,7 +386,7 @@ export const PropertyManager: React.FC = () => {
                   cursor: "pointer",
                 }}
               >
-                打开相位加载编辑器 ({(selectedNode.phase_layers ?? []).length} 层)
+                相位编辑器 ({(selectedNode.phase_layers ?? []).length} 层)
               </button>
             </div>
           )}
@@ -364,8 +394,8 @@ export const PropertyManager: React.FC = () => {
           {!isGeometryFrozen && <DesignAlignmentPanel key={`${projectId}:${selectedNode.id}`} node={selectedNode} />}
 
           <div>
-            <div style={{ fontSize: 11, fontWeight: 600, color: "#475569", marginBottom: 4 }}>
-              光学物理参数
+            <div style={{ fontSize: 11, fontWeight: 600, color: "var(--text-secondary)", marginBottom: 4 }}>
+              物理参数
             </div>
             <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
               {COMPONENT_REGISTRY[selectedNode.kind].paramFields.map((f) => {
@@ -380,20 +410,20 @@ export const PropertyManager: React.FC = () => {
                   0;
                 if (f.control === "checkbox") {
                   return (
-                    <label key={fieldId} style={{ display: "flex", alignItems: "center", gap: 4, fontSize: 11, color: "#64748b" }}>
+                    <label key={fieldId} className="pm-toggle">
+                      <span>{f.label}</span>
                       <input
                         type="checkbox"
                         aria-label={fieldId}
                         checked={value === 1}
                         onChange={(e) => updateNodeParam(selectedNode.id, f.key, e.target.checked ? 1 : 0)}
                       />
-                      {f.label}
                     </label>
                   );
                 }
                 return (
                   <label key={fieldId} style={{ display: "flex", flexDirection: "column", gap: 2 }}>
-                    <span style={{ fontSize: 11, color: "#64748b" }}>
+                    <span style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
                       {f.label} {f.unit ? `(${f.unit})` : ""}
                     </span>
                     <NumericDraftInput
@@ -405,7 +435,7 @@ export const PropertyManager: React.FC = () => {
                       value={value}
                       onCommit={(num) => updateNodeParam(selectedNode.id, f.key, num)}
                     />
-                    {f.help && <small style={{ fontSize: 10, color: "#64748b", lineHeight: 1.4 }}>{f.help}</small>}
+                    {f.help && <small style={{ fontSize: 10, color: "var(--text-muted)", lineHeight: 1.35 }}>{f.help}</small>}
                   </label>
                 );
               })}
@@ -420,16 +450,14 @@ export const PropertyManager: React.FC = () => {
               const resX = Math.max(1, Math.round((wMm * 1000) / effUm));
               const resY = Math.max(1, Math.round((hMm * 1000) / effUm));
               return (
-                <div style={{ marginTop: 6, padding: "5px 7px", borderRadius: 4, background: "#f0fdf4", border: "1px solid #bbf7d0", fontSize: 10.5, color: "#166534", lineHeight: 1.45 }}>
-                  物理阵列: <strong>{resX} × {resY} px</strong>
-                  <br />
-                  有效像元: {effUm.toFixed(2)} μm ({wMm.toFixed(1)}×{hMm.toFixed(1)} mm)
+                <div className="tabular" style={{ marginTop: 6, padding: "5px 7px", borderRadius: 5, background: "var(--ok-soft)", border: "1px solid var(--ok-border)", fontSize: 10.5, color: "var(--ok)", lineHeight: 1.45 }}>
+                  阵列: <strong>{resX} × {resY} px</strong> · {effUm.toFixed(2)} μm
                 </div>
               );
             })()}
           </div>
 
-          <div style={{ borderTop: "1px solid #e2e8f0", paddingTop: 6 }}>
+          <div style={{ borderTop: "1px solid var(--border)", paddingTop: 6 }}>
             <button
               type="button"
               onClick={() => setShowErrorModel(!showErrorModel)}
@@ -443,12 +471,12 @@ export const PropertyManager: React.FC = () => {
                 padding: "2px 0",
                 fontSize: 11,
                 fontWeight: 600,
-                color: "#475569",
+                color: "var(--text-secondary)",
                 cursor: "pointer",
               }}
             >
-              <span>{showErrorModel ? "▾ 近似实际偏置与公差模型" : "▸ 近似实际偏置与公差模型"}</span>
-              <span style={{ fontSize: 10, color: "#94a3b8" }}>
+              <span>{showErrorModel ? "▾ 偏置与公差" : "▸ 偏置与公差"}</span>
+              <span className="tabular" style={{ fontSize: 10, color: "var(--text-muted)" }}>
                 ±{(selectedNode.error_spec?.pos_std_mm ?? 0.02).toFixed(2)}mm
               </span>
             </button>
@@ -559,60 +587,141 @@ export const PropertyManager: React.FC = () => {
           </div>
 
           <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 4, paddingTop: 2 }}>
-            <span style={{ fontSize: 11, fontWeight: 600, color: "#64748b", marginRight: 2 }}>端口:</span>
+            <span style={{ fontSize: 10.5, fontWeight: 600, color: "var(--text-muted)", marginRight: 2 }}>端口</span>
             {getNodePorts(selectedNode).map((p) => (
-              <span
-                key={p.name}
-                style={{
-                  padding: "1px 6px",
-                  borderRadius: 4,
-                  background: "#f1f5f9",
-                  border: "1px solid #cbd5e1",
-                  fontSize: 10.5,
-                  color: "#334155",
-                }}
-              >
+              <span key={p.name} className="pm-badge">
                 .{p.name}
               </span>
             ))}
           </div>
         </div>
       ) : selectedConstraint ? (
-        <div style={{ padding: 12, display: "flex", flexDirection: "column", gap: 12 }}>
-          <div>
-            <div style={{ fontSize: 13, fontWeight: 700, color: "#0f172a" }}>约束 {selectedConstraint.id}</div>
-            <div style={{ fontSize: 12, color: "#475569", marginTop: 4 }}>
+        <div style={{ padding: 12, display: "flex", flexDirection: "column", gap: 10 }}>
+          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+              <span style={{ fontSize: 13, fontWeight: 700, color: "var(--text)" }}>{selectedConstraint.id}</span>
+              <span className="pm-badge">{constraintTypeLabel(selectedConstraint.type)}</span>
+            </div>
+            <div className="tabular" style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
               {describeConstraint(selectedConstraint)}
             </div>
           </div>
 
-          <label
-            style={{
-              display: "flex",
-              alignItems: "center",
-              gap: 8,
-              padding: "6px 8px",
-              borderRadius: 4,
-              background: "#f8fafc",
-              border: "1px solid #e2e8f0",
-              fontSize: 12,
-              cursor: "pointer",
-            }}
-          >
+          <label className="pm-toggle" data-disabled={isGeometryFrozen}>
+            <span>启用</span>
             <input
               type="checkbox"
+              disabled={isGeometryFrozen}
               checked={selectedConstraint.enabled}
               onChange={() => toggleConstraintEnabled(selectedConstraint.id)}
             />
-            <span>启用此约束 (取消勾选以抑制)</span>
           </label>
+
+          {selectedConstraint.type === "table_plane" && (
+            <div className="pm-card">
+              <label style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                <span style={{ fontSize: 11, color: "#64748b" }}>光轴高度 Z (mm)</span>
+                <NumericDraftInput
+                  key={`constraint-${selectedConstraint.id}-height`}
+                  ariaLabel={`constraint-${selectedConstraint.id}-height`}
+                  disabled={isGeometryFrozen}
+                  value={selectedConstraint.height_mm}
+                  onCommit={(v) => updateConstraintTablePlane(selectedConstraint.id, { height_mm: v })}
+                />
+              </label>
+              <label className="pm-toggle" data-disabled={isGeometryFrozen}>
+                <span>螺孔网格吸附</span>
+                <input
+                  type="checkbox"
+                  disabled={isGeometryFrozen}
+                  checked={
+                    selectedConstraint.snap_grid_mm !== null &&
+                    selectedConstraint.snap_grid_mm !== undefined
+                  }
+                  onChange={(e) =>
+                    updateConstraintTablePlane(selectedConstraint.id, {
+                      snap_grid_mm: e.target.checked ? project.bench.gridPitchMm : null,
+                    })
+                  }
+                />
+              </label>
+              {selectedConstraint.snap_grid_mm !== null &&
+                selectedConstraint.snap_grid_mm !== undefined && (
+                  <label style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                    <span style={{ fontSize: 11, color: "#64748b" }}>螺距 (mm)</span>
+                    <NumericDraftInput
+                      key={`constraint-${selectedConstraint.id}-snap`}
+                      ariaLabel={`constraint-${selectedConstraint.id}-snap`}
+                      disabled={isGeometryFrozen}
+                      min={1}
+                      disallowZero
+                      value={selectedConstraint.snap_grid_mm}
+                      onCommit={(v) => updateConstraintTablePlane(selectedConstraint.id, { snap_grid_mm: v })}
+                    />
+                  </label>
+                )}
+            </div>
+          )}
+
+          {selectedConstraint.type === "position_pin" && (
+            <div className="pm-card">
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
+                <label style={{ display: "flex", flexDirection: "column", gap: 3, minWidth: 0 }}>
+                  <span style={{ fontSize: 11, color: "#64748b" }}>X (mm)</span>
+                  <NumericDraftInput
+                    key={`constraint-${selectedConstraint.id}-x`}
+                    ariaLabel={`constraint-${selectedConstraint.id}-x`}
+                    disabled={isGeometryFrozen}
+                    value={selectedConstraint.x_mm}
+                    onCommit={(v) => updateConstraintPositionPin(selectedConstraint.id, { x_mm: v })}
+                  />
+                </label>
+                <label style={{ display: "flex", flexDirection: "column", gap: 3, minWidth: 0 }}>
+                  <span style={{ fontSize: 11, color: "#64748b" }}>Y (mm)</span>
+                  <NumericDraftInput
+                    key={`constraint-${selectedConstraint.id}-y`}
+                    ariaLabel={`constraint-${selectedConstraint.id}-y`}
+                    disabled={isGeometryFrozen}
+                    value={selectedConstraint.y_mm}
+                    onCommit={(v) => updateConstraintPositionPin(selectedConstraint.id, { y_mm: v })}
+                  />
+                </label>
+              </div>
+              <label className="pm-toggle" data-disabled={isGeometryFrozen}>
+                <span>同时锁定 Z</span>
+                <input
+                  type="checkbox"
+                  disabled={isGeometryFrozen}
+                  checked={selectedConstraint.z_mm !== null && selectedConstraint.z_mm !== undefined}
+                  onChange={(e) =>
+                    updateConstraintPositionPin(selectedConstraint.id, {
+                      z_mm: e.target.checked ? project.bench.postHeightMm : null,
+                    })
+                  }
+                />
+              </label>
+              {selectedConstraint.z_mm !== null && selectedConstraint.z_mm !== undefined && (
+                <label style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                  <span style={{ fontSize: 11, color: "#64748b" }}>Z (mm)</span>
+                  <NumericDraftInput
+                    key={`constraint-${selectedConstraint.id}-z`}
+                    ariaLabel={`constraint-${selectedConstraint.id}-z`}
+                    disabled={isGeometryFrozen}
+                    value={selectedConstraint.z_mm}
+                    onCommit={(v) => updateConstraintPositionPin(selectedConstraint.id, { z_mm: v })}
+                  />
+                </label>
+              )}
+            </div>
+          )}
 
           {selectedConstraint.type === "axial_distance" && (
             <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-              <span style={{ fontSize: 11, color: "#64748b" }}>目标轴向间距 (mm)</span>
+              <span style={{ fontSize: 11, color: "#64748b" }}>间距 (mm)</span>
               <NumericDraftInput
                 key={`constraint-${selectedConstraint.id}-distance`}
                 ariaLabel={`constraint-${selectedConstraint.id}-distance`}
+                disabled={isGeometryFrozen}
                 min={0.1}
                 disallowZero
                 value={selectedConstraint.distance_mm}
@@ -622,74 +731,294 @@ export const PropertyManager: React.FC = () => {
           )}
 
           {selectedConstraint.type === "mirror_reflection" && (
-            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-              <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11.5, color: "#334155", cursor: "pointer" }}>
+            <div className="pm-card">
+              <label className="pm-toggle" data-disabled={isGeometryFrozen}>
+                <span>锁定入射角</span>
                 <input
                   type="checkbox"
-                  checked={selectedConstraint.bend_angle_deg !== null && selectedConstraint.bend_angle_deg !== undefined}
+                  disabled={isGeometryFrozen}
+                  checked={
+                    selectedConstraint.bend_angle_deg !== null &&
+                    selectedConstraint.bend_angle_deg !== undefined
+                  }
                   onChange={(e) =>
-                    updateConstraintBendAngle(selectedConstraint.id, e.target.checked ? 90.0 : null)
+                    updateConstraintBendAngle(
+                      selectedConstraint.id,
+                      e.target.checked ? estimateCurrentBendAngleDeg(selectedConstraint) : null
+                    )
                   }
                 />
-                <span>锁定折转角 (取消为自适应命中)</span>
               </label>
-              {selectedConstraint.bend_angle_deg !== null && selectedConstraint.bend_angle_deg !== undefined && (
-                <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                  <span style={{ fontSize: 11, color: "#64748b" }}>折转角 (°)</span>
-                  <NumericDraftInput
-                    key={`constraint-${selectedConstraint.id}-bend`}
-                    ariaLabel={`constraint-${selectedConstraint.id}-bend`}
-                    min={0.5}
-                    max={179.5}
-                    step={5}
-                    disallowZero
-                    value={selectedConstraint.bend_angle_deg}
-                    onCommit={(v) => updateConstraintBendAngle(selectedConstraint.id, v)}
-                  />
-                </label>
-              )}
+              {selectedConstraint.bend_angle_deg !== null &&
+                selectedConstraint.bend_angle_deg !== undefined && (
+                  <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 4 }}>
+                      <span style={{ fontSize: 11, color: "#64748b" }}>入射角 θ (°)</span>
+                      <span className="pm-badge">折转 {selectedConstraint.bend_angle_deg.toFixed(1)}°</span>
+                    </div>
+                    <NumericDraftInput
+                      key={`constraint-${selectedConstraint.id}-inc`}
+                      ariaLabel={`constraint-${selectedConstraint.id}-inc`}
+                      disabled={isGeometryFrozen}
+                      min={0.25}
+                      max={89.75}
+                      step={0.5}
+                      disallowZero
+                      value={Number(((180 - selectedConstraint.bend_angle_deg) / 2).toFixed(2))}
+                      onCommit={(incDeg) =>
+                        updateConstraintBendAngle(
+                          selectedConstraint.id,
+                          Number((180 - 2 * incDeg).toFixed(2))
+                        )
+                      }
+                    />
+                  </label>
+                )}
             </div>
           )}
-          <button
-            onClick={() => removeConstraint(selectedConstraint.id)}
-            style={{
-              padding: "6px 10px",
-              borderRadius: 4,
-              border: "1px solid #fecaca",
-              background: "#fef2f2",
-              color: "#dc2626",
-              fontSize: 12,
-              cursor: "pointer",
-            }}
-          >
-            删除该约束
-          </button>
+
+          {!isGeometryFrozen && (
+            <button
+              type="button"
+              className="ui-btn-danger"
+              onClick={() => removeConstraint(selectedConstraint.id)}
+              style={{ width: "100%" }}
+            >
+              删除约束
+            </button>
+          )}
+        </div>
+      ) : isMultiSelect ? (
+        <div style={{ padding: 12, display: "flex", flexDirection: "column", gap: 10 }}>
+          <div className="pm-card">
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+              <strong style={{ fontSize: 12, color: "var(--text)" }}>
+                已选中 {selectedNodes.length} 个元件
+              </strong>
+              <span className="pm-badge">
+                可移动 {selectedNodes.filter((n) => !n.fixed).length}
+              </span>
+            </div>
+            {!isGeometryFrozen && (
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 4 }}>
+                <button
+                  type="button"
+                  className="ui-btn tabular"
+                  onClick={() => rotateSelectedNodes(-15)}
+                >
+                  -15°
+                </button>
+                <button
+                  type="button"
+                  className="ui-btn tabular"
+                  onClick={() => rotateSelectedNodes(15)}
+                >
+                  +15°
+                </button>
+                <button
+                  type="button"
+                  className="ui-btn tabular"
+                  onClick={() => rotateSelectedNodes(90)}
+                >
+                  +90°
+                </button>
+              </div>
+            )}
+            <div style={{ display: "flex", flexDirection: "column", gap: 4, maxHeight: 220, overflowY: "auto" }} className="optilab-scroll">
+              {selectedNodes.map((n) => (
+                <button
+                  key={n.id}
+                  type="button"
+                  className="pm-dof-item"
+                  onClick={() => selectNode(n.id)}
+                >
+                  <span style={{ fontWeight: 500 }}>
+                    {n.id}
+                    {n.fixed ? " · 固" : ""}
+                  </span>
+                  <span className="pm-badge mono-num">
+                    ({n.pose.x.toFixed(0)}, {n.pose.y.toFixed(0)})
+                  </span>
+                </button>
+              ))}
+            </div>
+            {!isGeometryFrozen && (
+              <button
+                type="button"
+                className="ui-btn-danger"
+                style={{ width: "100%" }}
+                onClick={() => removeComponents(selectedNodes.map((n) => n.id))}
+              >
+                批量删除 ({selectedNodes.length})
+              </button>
+            )}
+          </div>
         </div>
       ) : (
-        <div style={{ padding: 14, fontSize: 12, color: "#64748b", lineHeight: 1.6 }}>
-          <div style={{ fontWeight: 600, color: "#334155", marginBottom: 6 }}>未选中对象</div>
-          <div>点击画布或左侧设计树中的光学元件、尺寸标注或约束条目，可在此编辑精密参数。</div>
+        <div style={{ padding: 12, display: "flex", flexDirection: "column", gap: 10 }}>
+          <div className="pm-card">
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+              <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text)" }}>光学台面</span>
+              <span className="pm-badge mono-num">
+                {Math.round(project.bench.widthMm)}×{Math.round(project.bench.heightMm)} mm
+              </span>
+            </div>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
+              <label style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                <span style={{ fontSize: 10.5, color: "var(--text-muted)" }}>宽 W (mm)</span>
+                <NumericDraftInput
+                  ariaLabel="bench-width-mm"
+                  min={300}
+                  max={6000}
+                  step={100}
+                  value={Math.round(project.bench.widthMm)}
+                  onCommit={(widthMm) => updateBench({ widthMm })}
+                />
+              </label>
+              <label style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                <span style={{ fontSize: 10.5, color: "var(--text-muted)" }}>高 H (mm)</span>
+                <NumericDraftInput
+                  ariaLabel="bench-height-mm"
+                  min={300}
+                  max={4000}
+                  step={100}
+                  value={Math.round(project.bench.heightMm)}
+                  onCommit={(heightMm) => updateBench({ heightMm })}
+                />
+              </label>
+            </div>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 4 }}>
+              {(
+                [
+                  [900, 600],
+                  [1200, 900],
+                  [1800, 1200],
+                  [2400, 1200],
+                ] as const
+              ).map(([w, h]) => {
+                const active =
+                  Math.abs(project.bench.widthMm - w) < 1 && Math.abs(project.bench.heightMm - h) < 1;
+                return (
+                  <button
+                    key={`${w}x${h}`}
+                    type="button"
+                    className="ui-btn mono-num"
+                    style={{
+                      height: 24,
+                      fontSize: 10.5,
+                      borderColor: active ? "var(--accent)" : undefined,
+                      color: active ? "var(--accent-text)" : undefined,
+                      background: active ? "var(--accent-soft)" : undefined,
+                    }}
+                    onClick={() => updateBench({ widthMm: w, heightMm: h })}
+                  >
+                    {w}×{h}
+                  </button>
+                );
+              })}
+            </div>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
+              <label style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                <span style={{ fontSize: 10.5, color: "var(--text-muted)" }}>螺孔间距</span>
+                <select
+                  aria-label="bench-pitch"
+                  className="optilab-input mono-num"
+                  value={Math.abs(project.bench.gridPitchMm - 25.4) < 0.05 ? "25.4" : "25"}
+                  onChange={(e) => {
+                    const pitch = Number(e.target.value);
+                    updateBench({
+                      gridPitchMm: pitch,
+                      unitSystem: pitch === 25.4 ? "imperial" : "metric",
+                    });
+                  }}
+                >
+                  <option value="25">25 mm (M6)</option>
+                  <option value="25.4">25.4 mm (1&quot;)</option>
+                </select>
+              </label>
+              <label style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                <span style={{ fontSize: 10.5, color: "var(--text-muted)" }}>光轴高 Z</span>
+                <NumericDraftInput
+                  ariaLabel="bench-post-height-mm"
+                  disabled={isGeometryFrozen}
+                  min={10}
+                  max={500}
+                  step={5}
+                  value={project.bench.postHeightMm}
+                  onCommit={(postHeightMm) => updateBench({ postHeightMm })}
+                />
+              </label>
+            </div>
+            {project.nodes.length > 0 && (
+              <button
+                type="button"
+                className="ui-btn"
+                style={{ width: "100%", height: 26, fontSize: 11 }}
+                onClick={() => {
+                  const maxAbsX = Math.max(...project.nodes.map((n) => Math.abs(n.pose.x) + 150), 450);
+                  const maxAbsY = Math.max(...project.nodes.map((n) => Math.abs(n.pose.y) + 150), 300);
+                  const nextW = Math.min(6000, Math.max(600, Math.ceil((maxAbsX * 2) / 100) * 100));
+                  const nextH = Math.min(4000, Math.max(600, Math.ceil((maxAbsY * 2) / 100) * 100));
+                  updateBench({ widthMm: nextW, heightMm: nextH });
+                }}
+              >
+                按元件范围自动适配台面
+              </button>
+            )}
+          </div>
           {solveReport && (
-            <div
-              style={{
-                marginTop: 14,
-                padding: 10,
-                borderRadius: 6,
-                background: "#f8fafc",
-                border: "1px solid #e2e8f0",
-                fontSize: 11,
-                color: "#334155",
-              }}
-            >
-              <div style={{ fontWeight: 600, marginBottom: 4 }}>当前装配体求解摘要</div>
-              <div>状态: {solveReport.converged ? "已收敛" : "存在冲突"}</div>
-              <div>最大残差: {solveReport.max_residual.toExponential(2)}</div>
-              <div>
-                剩余自由度: {solveReport.dof_remaining} / {solveReport.dof_total}
+            <div className="pm-card">
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                <span
+                  style={{
+                    fontSize: 12,
+                    fontWeight: 700,
+                    color: !solveReport.converged
+                      ? "var(--danger)"
+                      : solveReport.dof_remaining === 0
+                        ? "var(--ok)"
+                        : "var(--warn)",
+                  }}
+                >
+                  {!solveReport.converged
+                    ? "过约束冲突"
+                    : solveReport.dof_remaining === 0
+                      ? "完全约束"
+                      : "欠约束"}
+                </span>
+                <span className="pm-badge">
+                  DoF {solveReport.dof_remaining}/{solveReport.dof_total}
+                </span>
               </div>
+              <div className="tabular" style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                残差 {solveReport.max_residual.toExponential(1)}
+              </div>
+              {(solveReport.unconstrained_modes?.length ?? 0) > 0 && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 4, marginTop: 2 }}>
+                  {solveReport.unconstrained_modes!.map((mode, idx) => {
+                    const targetNode = mode.node_ids.length === 1 ? mode.node_ids[0] : null;
+                    return (
+                      <button
+                        key={`${mode.kind}_${idx}`}
+                        type="button"
+                        className="pm-dof-item"
+                        disabled={!targetNode}
+                        onClick={() => targetNode && selectNode(targetNode)}
+                      >
+                        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {mode.label}
+                        </span>
+                        <span className="pm-badge">{mode.dof}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
               {solveReport.conflicting_constraints.length > 0 && (
-                <div style={{ color: "#dc2626", marginTop: 4 }}>
-                  冲突: {solveReport.conflicting_constraints.join("; ")}
+                <div style={{ display: "flex", flexDirection: "column", gap: 3, color: "var(--danger)", fontSize: 11 }}>
+                  {solveReport.conflicting_constraints.map((msg, idx) => (
+                    <div key={idx}>{msg}</div>
+                  ))}
                 </div>
               )}
             </div>

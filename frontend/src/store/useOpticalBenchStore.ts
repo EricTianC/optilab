@@ -90,7 +90,8 @@ interface SessionSnapshotDTO {
 }
 
 interface DragSnapshot {
-  nodeId: string;
+  nodeIds: string[];
+  mode: "translate" | "rotate";
   before: OpticalProject;
 }
 
@@ -115,6 +116,7 @@ interface WorkbenchState {
   showToleranceBand: boolean;
 
   selectedNodeId: string | null;
+  selectedNodeIds: string[];
   selectedConstraintId: string | null;
 
   segments: OpticalSegmentDTO[];
@@ -155,6 +157,8 @@ interface WorkbenchState {
   setShowMechanicalFootprint: (show: boolean) => void;
   setShowToleranceBand: (show: boolean) => void;
   selectNode: (id: string | null) => void;
+  selectNodes: (ids: string[]) => void;
+  toggleNodeSelection: (id: string) => void;
   selectConstraint: (id: string | null) => void;
 
   undo: () => void;
@@ -165,17 +169,27 @@ interface WorkbenchState {
   duplicateProject: (newName?: string) => void;
   deleteSavedProject: (projectId: string) => void;
   importProjectJson: (raw: string) => void;
-  placeComponent: (kind: InstrumentKind, x: number, y: number) => void;
+  placeComponent: (kind: InstrumentKind, x: number, y: number, rz?: number) => void;
   removeComponent: (id: string) => void;
+  removeComponents: (ids: string[]) => void;
   beginNodeDrag: (id: string) => void;
   previewNodeDrag: (id: string, x: number, y: number) => void;
   commitNodeDrag: () => void;
+  beginNodesDrag: (ids: string[], mode?: "translate" | "rotate") => void;
+  previewNodesTranslate: (anchorId: string, targetAnchorX: number, targetAnchorY: number) => void;
+  previewNodesRotate: (centerX: number, centerY: number, deltaRad: number) => void;
+  commitNodesTransform: (syncPositionPins?: boolean) => void;
+  rotateSelectedNodes: (deltaDeg: number, idsOverride?: string[]) => void;
+  nudgeSelectedNodes: (dxMm: number, dyMm: number) => void;
+  previewBenchResize: (widthMm: number, heightMm: number) => void;
+  updateBench: (patch: Partial<OpticalProject["bench"]>) => void;
 
   updateNodePose: (id: string, pose: Partial<Pose6D>) => void;
   alignToTarget: (nodeId: string, targetId: string, mode: "aim" | "place_target", branchId?: string) => Promise<void>;
   updateNodeFixed: (id: string, fixed: boolean) => void;
   updateNodeParam: (id: string, key: string, value: number) => void;
   updateNodeErrorSpec: (id: string, errorSpec: Partial<ErrorSpecDTO>) => void;
+  addPositionPinConstraint: (nodeId: string, xMm: number, yMm: number, zMm?: number | null) => void;
   addCoaxialConstraint: (nodeA: string, portA: string, nodeB: string, portB: string) => void;
   addAxialDistanceConstraint: (nodeA: string, portA: string, nodeB: string, portB: string, distanceMm: number) => void;
   addMirrorReflectionConstraint: (
@@ -189,6 +203,14 @@ interface WorkbenchState {
   ) => void;
   updateConstraintDistance: (constraintId: string, distanceMm: number) => void;
   updateConstraintBendAngle: (constraintId: string, bendAngleDeg: number | null) => void;
+  updateConstraintTablePlane: (
+    constraintId: string,
+    patch: { height_mm?: number; snap_grid_mm?: number | null }
+  ) => void;
+  updateConstraintPositionPin: (
+    constraintId: string,
+    patch: { x_mm?: number; y_mm?: number; z_mm?: number | null }
+  ) => void;
   toggleConstraintEnabled: (constraintId: string) => void;
   removeConstraint: (constraintId: string) => void;
 
@@ -257,13 +279,22 @@ const initialProject = makeLaserLensCameraPreset();
 
 export const useOpticalBenchStore = create<WorkbenchState>((set, get) => {
   const applySnapshot = (snap: SessionSnapshotDTO) => {
-    const { selectedNodeId, selectedConstraintId, dragSnapshot, cameraTargetNodeId, projectId } = get();
+    const { selectedNodeId, selectedNodeIds, selectedConstraintId, dragSnapshot, cameraTargetNodeId, projectId } = get();
     if (dragSnapshot) return;
     const nextPid = snap.project_id ?? "laser-lens-camera";
     const switchedProject = nextPid !== projectId;
-    const nodeStillExists = selectedNodeId && snap.project.nodes.some((n) => n.id === selectedNodeId);
+    const existingIds = new Set(snap.project.nodes.map((n) => n.id));
+    const prunedIds = switchedProject
+      ? (snap.project.nodes[0] ? [snap.project.nodes[0].id] : [])
+      : selectedNodeIds.filter((id) => existingIds.has(id));
+    const nodeStillExists = !switchedProject && selectedNodeId !== null && existingIds.has(selectedNodeId);
+    const nextSelectedNodeId = switchedProject
+      ? (snap.project.nodes[0]?.id ?? null)
+      : nodeStillExists
+        ? selectedNodeId
+        : (prunedIds[prunedIds.length - 1] ?? null);
     const cStillExists =
-      selectedConstraintId && snap.project.constraints.some((c) => c.id === selectedConstraintId);
+      !switchedProject && selectedConstraintId && snap.project.constraints.some((c) => c.id === selectedConstraintId);
     const targetStillExists =
       !switchedProject && cameraTargetNodeId && snap.project.nodes.some((n) => n.id === cameraTargetNodeId);
     const nextTargetId = targetStillExists ? cameraTargetNodeId : null;
@@ -298,7 +329,8 @@ export const useOpticalBenchStore = create<WorkbenchState>((set, get) => {
       componentReports: snap.gaussian_result?.component_reports ?? [],
       simWarnings: snap.gaussian_result?.warnings ?? [],
       bomItems: snap.bom_items ?? computeLocalBom(snap.project),
-      selectedNodeId: nodeStillExists ? selectedNodeId : (snap.project.nodes[0]?.id ?? null),
+      selectedNodeId: nextSelectedNodeId,
+      selectedNodeIds: prunedIds,
       selectedConstraintId: cStillExists ? selectedConstraintId : null,
       triageReport: snap.triage_report ?? null,
       hardwareStatus: snap.hardware_status ?? null,
@@ -360,6 +392,7 @@ export const useOpticalBenchStore = create<WorkbenchState>((set, get) => {
     showToleranceBand: false,
 
     selectedNodeId: "lens1",
+    selectedNodeIds: ["lens1"],
     selectedConstraintId: null,
 
     segments: [],
@@ -436,9 +469,35 @@ export const useOpticalBenchStore = create<WorkbenchState>((set, get) => {
     setShowToleranceBand: (showToleranceBand) => set({ showToleranceBand }),
 
     selectNode: (selectedNodeId) =>
-      set({ selectedNodeId, selectedConstraintId: selectedNodeId ? null : get().selectedConstraintId }),
+      set({
+        selectedNodeId,
+        selectedNodeIds: selectedNodeId ? [selectedNodeId] : [],
+        selectedConstraintId: selectedNodeId ? null : get().selectedConstraintId,
+      }),
+    selectNodes: (ids) => {
+      const valid = new Set(get().project.nodes.map((n) => n.id));
+      const unique = Array.from(new Set(ids.filter((id) => valid.has(id))));
+      set({
+        selectedNodeIds: unique,
+        selectedNodeId: unique.length > 0 ? unique[unique.length - 1] : null,
+        selectedConstraintId: unique.length > 0 ? null : get().selectedConstraintId,
+      });
+    },
+    toggleNodeSelection: (id) => {
+      const cur = get().selectedNodeIds;
+      const next = cur.includes(id) ? cur.filter((x) => x !== id) : [...cur, id];
+      set({
+        selectedNodeIds: next,
+        selectedNodeId: next.length > 0 ? next[next.length - 1] : null,
+        selectedConstraintId: next.length > 0 ? null : get().selectedConstraintId,
+      });
+    },
     selectConstraint: (selectedConstraintId) =>
-      set({ selectedConstraintId, selectedNodeId: selectedConstraintId ? null : get().selectedNodeId }),
+      set({
+        selectedConstraintId,
+        selectedNodeId: selectedConstraintId ? null : get().selectedNodeId,
+        selectedNodeIds: selectedConstraintId ? [] : get().selectedNodeIds,
+      }),
 
     undo: () => {
       void sessionRequest("/api/v1/session/undo", "POST");
@@ -496,7 +555,7 @@ export const useOpticalBenchStore = create<WorkbenchState>((set, get) => {
       }
     },
 
-    placeComponent: (kind, x, y) => {
+    placeComponent: (kind, x, y, rz = 0) => {
       const { project, snapToGrid } = get();
       const pitch = project.bench.gridPitchMm;
       const px = snapToGrid ? Math.round(x / pitch) * pitch : x;
@@ -504,7 +563,7 @@ export const useOpticalBenchStore = create<WorkbenchState>((set, get) => {
       set({ activeTool: "select", placingKind: null });
       void sessionRequest("/api/v1/session/nodes", "POST", {
         kind,
-        pose: { x: px, y: py, z: project.bench.postHeightMm },
+        pose: { x: px, y: py, z: project.bench.postHeightMm, rz },
         fixed: false,
         auto_table_plane: true,
       });
@@ -514,41 +573,203 @@ export const useOpticalBenchStore = create<WorkbenchState>((set, get) => {
       void sessionRequest(`/api/v1/session/nodes/${encodeURIComponent(id)}`, "DELETE");
     },
 
+    removeComponents: (ids) => {
+      const unique = Array.from(new Set(ids));
+      if (unique.length === 0) return;
+      if (unique.length === 1) {
+        void sessionRequest(`/api/v1/session/nodes/${encodeURIComponent(unique[0])}`, "DELETE");
+        return;
+      }
+      void sessionRequest("/api/v1/session/nodes/batch-delete", "POST", { node_ids: unique });
+    },
+
     beginNodeDrag: (id) => {
-      const { project } = get();
-      if (get().workflowStage !== "design") return;
-      const node = project.nodes.find((n) => n.id === id);
-      if (!node || node.fixed) return;
-      set({ dragSnapshot: { nodeId: id, before: cloneProject(project) } });
+      get().beginNodesDrag([id], "translate");
     },
 
     previewNodeDrag: (id, x, y) => {
-      const { project, snapToGrid, dragSnapshot } = get();
-      if (!dragSnapshot || dragSnapshot.nodeId !== id) return;
-      const pitch = project.bench.gridPitchMm;
-      const nx = snapToGrid ? Math.round(x / pitch) * pitch : x;
-      const ny = snapToGrid ? Math.round(y / pitch) * pitch : y;
-      const updatedNodes = project.nodes.map((n) =>
-        n.id === id ? { ...n, pose: { ...n.pose, x: nx, y: ny } } : n
-      );
-      const nextProject = { ...project, nodes: updatedNodes };
-      set({ project: nextProject, bomItems: computeLocalBom(nextProject) });
+      get().previewNodesTranslate(id, x, y);
     },
 
     commitNodeDrag: () => {
+      get().commitNodesTransform(false);
+    },
+
+    beginNodesDrag: (ids, mode = "translate") => {
+      const { project, workflowStage } = get();
+      if (workflowStage !== "design") return;
+      const movable = ids.filter((id) => {
+        const n = project.nodes.find((item) => item.id === id);
+        return n && !n.fixed;
+      });
+      if (movable.length === 0) return;
+      set({ dragSnapshot: { nodeIds: movable, mode, before: cloneProject(project) } });
+    },
+
+    previewNodesTranslate: (anchorId, targetAnchorX, targetAnchorY) => {
+      const { snapToGrid, dragSnapshot } = get();
+      if (!dragSnapshot || dragSnapshot.mode !== "translate") return;
+      const before = dragSnapshot.before;
+      const anchorBefore = before.nodes.find((n) => n.id === anchorId) ?? before.nodes.find((n) => dragSnapshot.nodeIds.includes(n.id));
+      if (!anchorBefore) return;
+      const pitch = before.bench.gridPitchMm || 25;
+      const snappedX = snapToGrid ? Math.round(targetAnchorX / pitch) * pitch : targetAnchorX;
+      const snappedY = snapToGrid ? Math.round(targetAnchorY / pitch) * pitch : targetAnchorY;
+      const dx = snappedX - anchorBefore.pose.x;
+      const dy = snappedY - anchorBefore.pose.y;
+      const targetSet = new Set(dragSnapshot.nodeIds);
+      const updatedNodes = before.nodes.map((n) =>
+        targetSet.has(n.id) ? { ...n, pose: { ...n.pose, x: n.pose.x + dx, y: n.pose.y + dy } } : n
+      );
+      const updatedConstraints =
+        dragSnapshot.nodeIds.length > 1
+          ? before.constraints.map((c) =>
+              c.type === "position_pin" && c.enabled && targetSet.has(c.node_id)
+                ? { ...c, x_mm: c.x_mm + dx, y_mm: c.y_mm + dy }
+                : c
+            )
+          : before.constraints;
+      const nextProject = { ...before, nodes: updatedNodes, constraints: updatedConstraints };
+      set({ project: nextProject, bomItems: computeLocalBom(nextProject) });
+    },
+
+    previewNodesRotate: (centerX, centerY, deltaRad) => {
+      const { dragSnapshot } = get();
+      if (!dragSnapshot || dragSnapshot.mode !== "rotate") return;
+      const before = dragSnapshot.before;
+      const targetSet = new Set(dragSnapshot.nodeIds);
+      const multi = dragSnapshot.nodeIds.length > 1;
+      const cos = Math.cos(deltaRad);
+      const sin = Math.sin(deltaRad);
+      const updatedNodes = before.nodes.map((n) => {
+        if (!targetSet.has(n.id)) return n;
+        let nextX = n.pose.x;
+        let nextY = n.pose.y;
+        if (multi) {
+          const rx = n.pose.x - centerX;
+          const ry = n.pose.y - centerY;
+          nextX = centerX + rx * cos - ry * sin;
+          nextY = centerY + rx * sin + ry * cos;
+        }
+        return { ...n, pose: { ...n.pose, x: nextX, y: nextY, rz: n.pose.rz + deltaRad } };
+      });
+      const updatedConstraints = multi
+        ? before.constraints.map((c) => {
+            if (c.type === "position_pin" && c.enabled && targetSet.has(c.node_id)) {
+              const nn = updatedNodes.find((x) => x.id === c.node_id);
+              if (nn) return { ...c, x_mm: nn.pose.x, y_mm: nn.pose.y };
+            }
+            return c;
+          })
+        : before.constraints;
+      const nextProject = { ...before, nodes: updatedNodes, constraints: updatedConstraints };
+      set({ project: nextProject, bomItems: computeLocalBom(nextProject) });
+    },
+
+    commitNodesTransform: (syncPositionPins) => {
       const { dragSnapshot, project } = get();
       if (!dragSnapshot) return;
-      const prevNode = dragSnapshot.before.nodes.find((n) => n.id === dragSnapshot.nodeId);
-      const currNode = project.nodes.find((n) => n.id === dragSnapshot.nodeId);
+      const before = dragSnapshot.before;
+      const targetIds = dragSnapshot.nodeIds;
       set({ dragSnapshot: null });
-      if (!prevNode || !currNode) return;
-      const moved =
-        Math.abs(prevNode.pose.x - currNode.pose.x) > 1e-4 ||
-        Math.abs(prevNode.pose.y - currNode.pose.y) > 1e-4;
-      if (!moved) return;
-      void sessionRequest(`/api/v1/session/nodes/${encodeURIComponent(currNode.id)}`, "PATCH", {
-        pose: { x: currNode.pose.x, y: currNode.pose.y },
+      const updates: Array<{ id: string; pose: { x: number; y: number; rz: number } }> = [];
+      for (const id of targetIds) {
+        const prev = before.nodes.find((n) => n.id === id);
+        const curr = project.nodes.find((n) => n.id === id);
+        if (!prev || !curr) continue;
+        const changed =
+          Math.abs(prev.pose.x - curr.pose.x) > 1e-4 ||
+          Math.abs(prev.pose.y - curr.pose.y) > 1e-4 ||
+          Math.abs(prev.pose.rz - curr.pose.rz) > 1e-4;
+        if (changed) {
+          updates.push({
+            id: curr.id,
+            pose: { x: curr.pose.x, y: curr.pose.y, rz: curr.pose.rz },
+          });
+        }
+      }
+      if (updates.length === 0) return;
+      const shouldSyncPins = syncPositionPins ?? updates.length > 1;
+      if (updates.length === 1 && !shouldSyncPins) {
+        void sessionRequest(`/api/v1/session/nodes/${encodeURIComponent(updates[0].id)}`, "PATCH", {
+          pose: updates[0].pose,
+        });
+      } else {
+        void sessionRequest("/api/v1/session/nodes/batch", "PATCH", {
+          updates,
+          sync_position_pins: shouldSyncPins,
+        });
+      }
+    },
+
+    rotateSelectedNodes: (deltaDeg, idsOverride) => {
+      const { project, selectedNodeIds, workflowStage } = get();
+      if (workflowStage !== "design") return;
+      const targetIds = idsOverride ?? selectedNodeIds;
+      const movable = project.nodes.filter((n) => targetIds.includes(n.id) && !n.fixed);
+      if (movable.length === 0) return;
+      const rad = (deltaDeg * Math.PI) / 180;
+      const cx = movable.reduce((acc, n) => acc + n.pose.x, 0) / movable.length;
+      const cy = movable.reduce((acc, n) => acc + n.pose.y, 0) / movable.length;
+      const cos = Math.cos(rad);
+      const sin = Math.sin(rad);
+      const multi = movable.length > 1;
+      const updates = movable.map((n) => {
+        const rx = n.pose.x - cx;
+        const ry = n.pose.y - cy;
+        return {
+          id: n.id,
+          pose: {
+            x: multi ? cx + rx * cos - ry * sin : n.pose.x,
+            y: multi ? cy + rx * sin + ry * cos : n.pose.y,
+            rz: n.pose.rz + rad,
+          },
+        };
       });
+      if (updates.length === 1) {
+        void sessionRequest(`/api/v1/session/nodes/${encodeURIComponent(updates[0].id)}`, "PATCH", {
+          pose: { rz: updates[0].pose.rz },
+        });
+      } else {
+        void sessionRequest("/api/v1/session/nodes/batch", "PATCH", {
+          updates,
+          sync_position_pins: true,
+        });
+      }
+    },
+
+    nudgeSelectedNodes: (dxMm, dyMm) => {
+      const { project, selectedNodeIds, workflowStage } = get();
+      if (workflowStage !== "design") return;
+      const movable = project.nodes.filter((n) => selectedNodeIds.includes(n.id) && !n.fixed);
+      if (movable.length === 0) return;
+      const updates = movable.map((n) => ({
+        id: n.id,
+        pose: { x: n.pose.x + dxMm, y: n.pose.y + dyMm },
+      }));
+      void sessionRequest("/api/v1/session/nodes/batch", "PATCH", {
+        updates,
+        sync_position_pins: movable.length > 1,
+      });
+    },
+
+    previewBenchResize: (widthMm, heightMm) => {
+      set((state) => ({
+        project: {
+          ...state.project,
+          bench: { ...state.project.bench, widthMm, heightMm },
+        },
+      }));
+    },
+
+    updateBench: (patch) => {
+      set((state) => ({
+        project: {
+          ...state.project,
+          bench: { ...state.project.bench, ...patch },
+        },
+      }));
+      void sessionRequest("/api/v1/session/bench", "PATCH", patch);
     },
 
     alignToTarget: (nodeId, targetId, mode, branchId) => {
@@ -746,6 +967,19 @@ export const useOpticalBenchStore = create<WorkbenchState>((set, get) => {
         label,
       });
     },
+    addPositionPinConstraint: (nodeId, xMm, yMm, zMm = null) => {
+      const payload: Record<string, unknown> = {
+        type: "position_pin",
+        enabled: true,
+        node_id: nodeId,
+        x_mm: Number(xMm.toFixed(2)),
+        y_mm: Number(yMm.toFixed(2)),
+      };
+      if (zMm !== null && zMm !== undefined) {
+        payload.z_mm = Number(zMm.toFixed(2));
+      }
+      void sessionRequest("/api/v1/session/constraints", "POST", payload);
+    },
     addCoaxialConstraint: (nodeA, portA, nodeB, portB) => {
       const { project } = get();
       if (nodeA === nodeB) return;
@@ -812,6 +1046,12 @@ export const useOpticalBenchStore = create<WorkbenchState>((set, get) => {
       void sessionRequest(`/api/v1/session/constraints/${encodeURIComponent(constraintId)}`, "PATCH", {
         bend_angle_deg: bendAngleDeg,
       });
+    },
+    updateConstraintTablePlane: (constraintId, patch) => {
+      void sessionRequest(`/api/v1/session/constraints/${encodeURIComponent(constraintId)}`, "PATCH", patch);
+    },
+    updateConstraintPositionPin: (constraintId, patch) => {
+      void sessionRequest(`/api/v1/session/constraints/${encodeURIComponent(constraintId)}`, "PATCH", patch);
     },
     toggleConstraintEnabled: (constraintId) => {
       const c = get().project.constraints.find((item) => item.id === constraintId);

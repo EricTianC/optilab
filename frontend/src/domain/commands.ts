@@ -86,15 +86,40 @@ export function generateUniqueConstraintId(constraints: ConstraintSpecDTO[]): st
   return `c_${idx}`;
 }
 
+export function constraintTypeLabel(type: ConstraintSpecDTO["type"]): string {
+  if (type === "table_plane") return "台面";
+  if (type === "position_pin") return "孔位";
+  if (type === "coaxial") return "共轴";
+  if (type === "axial_distance") return "间距";
+  return "反射";
+}
+
+export function constraintAccentColor(type: ConstraintSpecDTO["type"]): string {
+  if (type === "table_plane") return "#94a3b8";
+  if (type === "position_pin") return "#0d9488";
+  if (type === "coaxial") return "#2563eb";
+  if (type === "axial_distance") return "#475569";
+  return "#d97706";
+}
+
 export function describeConstraint(c: ConstraintSpecDTO): string {
   if (c.type === "table_plane") {
-    return `台面基准: ${c.node_id} (z=${c.height_mm}mm)`;
+    const snap = c.snap_grid_mm ? ` · ${c.snap_grid_mm}mm网格` : "";
+    return `${c.node_id} · z=${c.height_mm}${snap}`;
+  }
+  if (c.type === "position_pin") {
+    const zPart = c.z_mm !== null && c.z_mm !== undefined ? `, ${c.z_mm}` : "";
+    return `${c.node_id} · (${c.x_mm}, ${c.y_mm}${zPart})`;
   }
   if (c.type === "coaxial") {
-    return `共光轴: ${c.node_a}.${c.port_a} ↔ ${c.node_b}.${c.port_b}`;
+    return `${c.node_a} ↔ ${c.node_b}`;
   }
   if (c.type === "axial_distance") {
-    return `轴向间距: ${c.node_a}.${c.port_a} → ${c.node_b}.${c.port_b} = ${c.distance_mm} mm`;
+    return `${c.node_a} → ${c.node_b} · ${c.distance_mm} mm`;
   }
-  return `反射折转: ${c.in_node} → ${c.mirror_node} → ${c.out_node}`;
+  const inc =
+    c.bend_angle_deg !== null && c.bend_angle_deg !== undefined
+      ? ` · θ=${((180 - c.bend_angle_deg) / 2).toFixed(1)}°`
+      : "";
+  return `${c.in_node} → ${c.mirror_node} → ${c.out_node}${inc}`;
 }

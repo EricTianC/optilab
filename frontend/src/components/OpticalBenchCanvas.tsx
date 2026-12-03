@@ -4,15 +4,18 @@ import { Grid, Html, Line, OrbitControls } from "@react-three/drei";
 import * as THREE from "three";
 import { COMPONENT_REGISTRY, isLensKind, isPolarizationKind } from "../domain/registry";
 import { wavelengthToColor, type BeamSamplePointDTO, type EscapedRayDTO, type InstrumentNodeDTO, type OpticalSegmentDTO } from "../domain/types";
+import { useTheme } from "../hooks/useTheme";
 import { useOpticalBenchStore } from "../store/useOpticalBenchStore";
 
 function InstrumentMesh({
   node,
   selected,
+  isDark,
   onSelect,
 }: {
   node: InstrumentNodeDTO;
   selected: boolean;
+  isDark: boolean;
   onSelect: () => void;
 }) {
   const meta = COMPONENT_REGISTRY[node.kind];
@@ -168,9 +171,9 @@ function InstrumentMesh({
 
       <LabelSprite
         text={`${node.id}${partSuffix}`}
-        borderColor={selected ? "#2563eb" : "#94a3b8"}
-        bg={selected ? "#eff6ff" : "#ffffff"}
-        textColor={selected ? "#1d4ed8" : "#0f172a"}
+        borderColor={selected ? (isDark ? "#38bdf8" : "#2563eb") : isDark ? "#334155" : "#94a3b8"}
+        bg={selected ? (isDark ? "#132a3e" : "#eff6ff") : isDark ? "#12171f" : "#ffffff"}
+        textColor={selected ? (isDark ? "#7dd3fc" : "#1d4ed8") : isDark ? "#e6edf6" : "#0f172a"}
         yOffset={apR + 15}
       />
     </group>
@@ -317,11 +320,12 @@ function BranchLabel({ position, escaped, children }: {
     <Html position={position} center zIndexRange={[2, 1]} style={{ pointerEvents: "none" }}>
       <div style={{
         transform: `translateY(${escaped ? -14 : 14}px)`,
-        padding: "2px 4px",
-        background: "rgba(255, 255, 255, 0.92)",
-        borderRadius: 3,
-        color: escaped ? "#92400e" : "#166534",
-        fontSize: 11,
+        padding: "2px 6px",
+        background: "var(--surface-elevated)",
+        border: "1px solid var(--border-strong)",
+        borderRadius: 4,
+        color: escaped ? "var(--warn)" : "var(--ok)",
+        fontSize: 10.5,
         fontWeight: 600,
         whiteSpace: "nowrap",
       }}>
@@ -366,6 +370,7 @@ function EscapedRayTail({ ray }: { ray: EscapedRayDTO }) {
 
 export const OpticalBenchCanvas: React.FC = () => {
   const { project, segments, escapedRays, beamSamples, selectedNodeId, selectNode } = useOpticalBenchStore();
+  const { isDark } = useTheme();
   const laserNode = project.nodes.find((n) => n.kind === "laser");
   const beamColor = wavelengthToColor(laserNode?.params.wavelength_nm ?? 632.8);
   const gridPitchMm = project.bench.gridPitchMm;
@@ -374,29 +379,32 @@ export const OpticalBenchCanvas: React.FC = () => {
     return segments.filter((segment) => cameraIds.has(segment.to_node_id));
   }, [project.nodes, segments]);
 
+  const bgHex = isDark ? "#0b0f14" : "#edf1f5";
+  const plateHex = isDark ? "#171d27" : "#dce3ec";
+
   return (
-    <div style={{ width: "100%", height: "100%", background: "#eef2f6", position: "relative" }}>
+    <div style={{ width: "100%", height: "100%", background: bgHex, position: "relative" }}>
       <Canvas
         camera={{ position: [260, 260, 260], fov: 40, near: 1, far: 5000 }}
         onPointerMissed={() => selectNode(null)}
       >
-        <color attach="background" args={["#eef2f6"]} />
-        <ambientLight intensity={0.9} />
-        <directionalLight position={[300, 500, 250]} intensity={1.1} />
-        <directionalLight position={[-250, 200, -250]} intensity={0.5} />
+        <color attach="background" args={[bgHex]} />
+        <ambientLight intensity={isDark ? 0.55 : 0.9} />
+        <directionalLight position={[300, 500, 250]} intensity={isDark ? 1.35 : 1.1} />
+        <directionalLight position={[-250, 200, -250]} intensity={isDark ? 0.7 : 0.5} />
 
-        {/* Machined optical breadboard */}
+        {/* Machined / dark-anodized optical breadboard */}
         <mesh position={[0, -6, 0]}>
           <boxGeometry args={[project.bench.widthMm, 12, project.bench.heightMm]} />
-          <meshStandardMaterial color="#dce3ec" metalness={0.2} roughness={0.65} />
+          <meshStandardMaterial color={plateHex} metalness={isDark ? 0.45 : 0.2} roughness={isDark ? 0.5 : 0.65} />
         </mesh>
         <Grid
           position={[0, 0.2, 0]}
           args={[project.bench.widthMm, project.bench.heightMm]}
           cellSize={gridPitchMm}
           sectionSize={gridPitchMm * 4}
-          cellColor="#cbd5e1"
-          sectionColor="#94a3b8"
+          cellColor={isDark ? "#232e40" : "#cbd5e1"}
+          sectionColor={isDark ? "#384963" : "#94a3b8"}
           fadeDistance={2000}
         />
 
@@ -405,6 +413,7 @@ export const OpticalBenchCanvas: React.FC = () => {
             key={node.id}
             node={node}
             selected={node.id === selectedNodeId}
+            isDark={isDark}
             onSelect={() => selectNode(node.id)}
           />
         ))}
@@ -426,40 +435,20 @@ export const OpticalBenchCanvas: React.FC = () => {
 
       <div
         role="status"
-        title="琥珀色虚线表示该出射分支未命中下游元件"
-        style={{
-          position: "absolute",
-          top: 10,
-          right: 10,
-          zIndex: 3,
-          padding: "3px 8px",
-          background: "rgba(255, 255, 255, 0.92)",
-          border: "1px solid #cbd5e1",
-          borderRadius: 4,
-          fontSize: 11,
-          color: "#475569",
-        }}
+        className="hud-pill tabular"
+        style={{ position: "absolute", top: 10, right: 10, zIndex: 3, fontWeight: 600 }}
       >
-        <span style={{ color: "#166534" }}>到达相机 {detectedSegments.length}</span>
-        {" · "}
-        <span style={{ color: "#92400e" }}>出射逸出 {escapedRays.length}</span>
+        <span style={{ color: "var(--ok)" }}>命中 {detectedSegments.length}</span>
+        {escapedRays.length > 0 && (
+          <span style={{ color: "var(--warn)" }}>· 逸出 {escapedRays.length}</span>
+        )}
       </div>
 
       <div
-        style={{
-          position: "absolute",
-          bottom: 10,
-          left: 10,
-          padding: "4px 10px",
-          background: "rgba(255, 255, 255, 0.92)",
-          border: "1px solid #cbd5e1",
-          borderRadius: 4,
-          fontSize: 11,
-          color: "#475569",
-          pointerEvents: "none",
-        }}
+        className="hud-pill tabular"
+        style={{ position: "absolute", bottom: 10, left: 10, pointerEvents: "none" }}
       >
-        3D 装配体视口 · 左键旋转 / 右键平移 / 滚轮缩放 · 平台螺孔 {gridPitchMm} mm · 光束包络 4× 放大
+        <span>3D 视口 · 螺孔 {gridPitchMm} mm · 包络 4×</span>
       </div>
     </div>
   );

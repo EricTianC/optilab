@@ -254,6 +254,16 @@ export type ConstraintSpecDTO =
   | {
       id: string;
       enabled: boolean;
+      type: "position_pin";
+      node_id: string;
+      x_mm: number;
+      y_mm: number;
+      z_mm?: number | null;
+      weight?: number;
+    }
+  | {
+      id: string;
+      enabled: boolean;
       type: "coaxial";
       node_a: string;
       port_a: string;
@@ -361,6 +371,13 @@ export interface GaussianComponentReportDTO {
   };
 }
 
+export interface UnconstrainedModeDTO {
+  kind: "rigid_body" | "node_free" | "coupled";
+  dof: number;
+  node_ids: string[];
+  label: string;
+}
+
 export interface ConstraintSolveReportDTO {
   converged: boolean;
   iterations: number;
@@ -370,6 +387,7 @@ export interface ConstraintSolveReportDTO {
   jacobian_rank: number;
   dof_remaining: number;
   conflicting_constraints: string[];
+  unconstrained_modes?: UnconstrainedModeDTO[];
   poses: Record<string, Pose6D>;
   geometry_frozen?: boolean;
 }
