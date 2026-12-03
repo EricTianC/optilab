@@ -1,6 +1,6 @@
 # OptiLab 工程交接文档（Handoff Runbook）
 
-系统设计及模块边界见 [架构与技术说明](ARCHITECTURE_AND_TECH_STACK.md)。
+首次安装、一键启动及分开启动见 [README](../README.md#本地启动)。系统设计及模块边界见 [架构与技术说明](ARCHITECTURE_AND_TECH_STACK.md)。
 
 ## 1. 运行环境与常用命令
 
@@ -8,24 +8,7 @@
 - **重建环境**：`pyproject.toml` 已声明全部后端运行与 `[dev]` 测试依赖（含 `numpy`、`scipy`、`torch`、`pydantic` 等）。新建虚拟环境时按目标硬件自选 PyTorch 发行包：`uv pip install --torch-backend=auto -e '.[dev]'`（纯 CPU 用 `--torch-backend=cpu`，指定 CUDA 用 `--torch-backend=cu126` 等，或通过 `UV_TORCH_BACKEND` 环境变量指定；使用 `pip` 时可配合 `--extra-index-url`）。前端依赖通过 `npm ci` 安装。
 - **NixOS GPU / OpenGL**：`.envrc` 加入 `/run/opengl-driver/lib`。CUDA 构建架构中包含 `sm_50`，不代表驱动可用；本机此前出现 CUDA 初始化警告。`default_torch_device("auto")` 依赖 `torch.cuda.is_available()`，需要复现 CPU 结果时，启动前设置 `CUDA_VISIBLE_DEVICES=""`。
 
-```bash
-# 从仓库根目录运行后端测试
-LD_LIBRARY_PATH="/run/opengl-driver/lib:$LD_LIBRARY_PATH" .venv/bin/pytest -v
-
-# 2. 启动后端服务（REST + WebSocket + MCP，默认端口 8000）
-LD_LIBRARY_PATH="/run/opengl-driver/lib:$LD_LIBRARY_PATH" .venv/bin/uvicorn optilab.api.server:app --host 127.0.0.1 --port 8000
-
-# 3. 运行 CLI 端到端闭环演示
-LD_LIBRARY_PATH="/run/opengl-driver/lib:$LD_LIBRARY_PATH" .venv/bin/optilab-demo
-
-# 4. 前端类型检查、生产构建与开发服务器（默认端口 5173，自动代理 /api -> 8000）
-cd frontend
-npm ci
-npx tsc --noEmit && npm run build
-npx vite --host 127.0.0.1 --port 5173
-```
-
-浏览器打开 `http://127.0.0.1:5173`；后端用 `GET /api/v1/health` 检查，接口参数见 `http://127.0.0.1:8000/docs`。两个前台进程各用 `Ctrl+C` 停止；未启用 `--reload` 时，修改 Python 后需重启后端。
+本地运行使用 `./scripts/dev.sh`（Bash）或 `.\scripts\dev.ps1`（Windows PowerShell），按 `Ctrl+C` 停止前后端；未启用 `--reload`，修改 Python 后需重启后端。后端以 `GET /api/v1/health` 检查，接口参数见 `http://127.0.0.1:8000/docs`。测试请按 [README 的开发命令](../README.md#开发命令) 从临时目录运行，避免写入用户工程目录。
 
 默认接口无应用级认证。保留本地监听；部署生产构建时，要给 `/api` 配置 HTTP 和 WebSocket 反代，不要直接向公共网络暴露控制接口。
 
