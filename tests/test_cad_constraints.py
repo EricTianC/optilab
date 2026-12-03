@@ -11,6 +11,7 @@ from optilab.cad.constraints import (
     CoaxialConstraint,
     MirrorReflectionConstraint,
     OpticalBenchAssembly,
+    PositionPinConstraint,
     TablePlaneConstraint,
     make_camera,
     make_laser_source,
@@ -178,3 +179,59 @@ def test_cascaded_oblique_mirror_and_reflective_slm_solve() -> None:
         ("lens1", "cam1"),
     ]
     assert abs(segs[2].incidence_angle_rad) < 1e-6
+
+
+def test_position_pin_axial_symmetry_and_svd_unconstrained_modes() -> None:
+    from optilab.cad.constraints import make_slm
+
+    # 1. Ungrounded assembly with free reflection angle + free camera distance -> exact 3 + 1 + 1 = 5 DoF diagnosis
+    asm = OpticalBenchAssembly()
+    asm.add_node(make_laser_source("laser1", pose=Pose6D(550.0, 0.0, 100.0, rz=math.pi), fixed=False))
+    asm.add_node(make_thin_lens("lens1", focal_length_mm=75.0, pose=Pose6D(300.0, 0.0, 100.0, rz=math.pi)))
+    asm.add_node(make_slm("slm1", pose=Pose6D(-100.0, 0.0, 100.0, rz=-3.07), geometry_mode="reflective"))
+    asm.add_node(make_camera("cam1", pose=Pose6D(150.0, 35.0, 100.0, rz=0.14)))
+    for nid in ("laser1", "lens1", "slm1", "cam1"):
+        asm.add_constraint(TablePlaneConstraint(nid, height_mm=100.0))
+    asm.add_constraint(CoaxialConstraint("laser1", "out", "lens1", "in"))
+    asm.add_constraint(AxialDistanceConstraint("laser1", "out", "lens1", "in", distance_mm=250.0))
+    asm.add_constraint(AxialDistanceConstraint("lens1", "out", "slm1", "normal", distance_mm=400.0))
+    asm.add_constraint(MirrorReflectionConstraint("lens1", "out", "slm1", "normal", "cam1", "in"))
+
+    rep = asm.solve_constraints()
+    assert rep.converged is True
+    assert rep.dof_remaining == 5
+    assert sum(m.dof for m in rep.unconstrained_modes) == rep.dof_remaining
+    kinds = {m.kind for m in rep.unconstrained_modes}
+    assert kinds == {"rigid_body", "node_free", "coupled"}
+
+    # 2. Pin cam1 XY position on an M6 hole while leaving yaw free + fix laser1 -> 0 DoF fully constrained
+    asm.nodes["laser1"].fixed = True
+    asm.add_constraint(PositionPinConstraint("cam1", x_mm=150.0, y_mm=25.0))
+    rep_pin = asm.solve_constraints()
+    assert rep_pin.converged is True
+    assert rep_pin.max_residual < 1e-10
+    assert rep_pin.dof_remaining == 0
+    assert rep_pin.unconstrained_modes == []
+    assert abs(asm.nodes["cam1"].pose.x - 150.0) < 1e-8
+    assert abs(asm.nodes["cam1"].pose.y - 25.0) < 1e-8
+
+    # 3. Reversed axial_distance(cam1.in -> slm1.normal) converges cleanly with locked bend angle
+    asm_rev = OpticalBenchAssembly()
+    asm_rev.add_node(make_laser_source("laser1", pose=Pose6D(200.0, 0.0, 100.0, rz=math.pi), fixed=True))
+    asm_rev.add_node(make_slm("slm1", pose=Pose6D(-200.0, 0.0, 100.0, rz=-3.07), geometry_mode="reflective"))
+    asm_rev.add_node(make_camera("cam1", pose=Pose6D(50.0, 35.0, 100.0, rz=0.14)))
+    for nid in ("slm1", "cam1"):
+        asm_rev.add_constraint(TablePlaneConstraint(nid, height_mm=100.0))
+    asm_rev.add_constraint(AxialDistanceConstraint("laser1", "out", "slm1", "normal", distance_mm=400.0))
+    asm_rev.add_constraint(
+        MirrorReflectionConstraint("laser1", "out", "slm1", "normal", "cam1", "in", bend_angle_deg=172.0)
+    )
+    asm_rev.add_constraint(AxialDistanceConstraint("cam1", "in", "slm1", "normal", distance_mm=250.0))
+
+    rep_rev = asm_rev.solve_constraints()
+    assert rep_rev.converged is True
+    assert rep_rev.max_residual < 1e-9
+    assert rep_rev.dof_remaining == 0
+    segs_rev = asm_rev.trace_optical_axis()
+    assert abs(segs_rev[1].length_mm - 250.0) < 1e-7
+    assert abs(math.degrees(segs_rev[0].incidence_angle_rad) - 4.0) < 1e-6

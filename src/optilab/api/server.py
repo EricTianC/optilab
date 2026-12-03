@@ -6,10 +6,10 @@ import gzip
 import base64
 import json
 import math
-from typing import Any, Literal, get_args
+from typing import Annotated, Any, Literal, Union, get_args
 from fastapi import FastAPI, HTTPException, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 import numpy as np
 import torch
 
@@ -84,27 +84,67 @@ class NodeSpec(BaseModel):
     phase_layers: list[dict[str, Any]] | None = None
 
 
-class ConstraintSpec(BaseModel):
+class _BaseConstraintSpec(BaseModel):
+    model_config = ConfigDict(extra="ignore")
     id: str | None = None
-    type: Literal["table_plane", "coaxial", "axial_distance", "mirror_reflection"]
     enabled: bool = True
-    node_id: str | None = None
+    weight: float = 1.0
+
+
+class TablePlaneConstraintSpec(_BaseConstraintSpec):
+    type: Literal["table_plane"]
+    node_id: str
     height_mm: float = 100.0
     snap_grid_mm: float | None = None
-    node_a: str | None = None
-    port_a: str | None = None
-    node_b: str | None = None
-    port_b: str | None = None
+
+
+class PositionPinConstraintSpec(_BaseConstraintSpec):
+    type: Literal["position_pin"]
+    node_id: str
+    x_mm: float
+    y_mm: float
+    z_mm: float | None = None
+
+
+class CoaxialConstraintSpec(_BaseConstraintSpec):
+    type: Literal["coaxial"]
+    node_a: str
+    port_a: str
+    node_b: str
+    port_b: str
     anti_parallel: bool = True
-    distance_mm: float | None = None
-    in_node: str | None = None
-    in_port: str | None = None
-    mirror_node: str | None = None
-    mirror_port: str | None = None
-    out_node: str | None = None
-    out_port: str | None = None
+
+
+class AxialDistanceConstraintSpec(_BaseConstraintSpec):
+    type: Literal["axial_distance"]
+    node_a: str
+    port_a: str
+    node_b: str
+    port_b: str
+    distance_mm: float
+
+
+class MirrorReflectionConstraintSpec(_BaseConstraintSpec):
+    type: Literal["mirror_reflection"]
+    in_node: str
+    in_port: str
+    mirror_node: str
+    mirror_port: str
+    out_node: str
+    out_port: str
     bend_angle_deg: float | None = None
-    weight: float = 1.0
+
+
+ConstraintSpec = Annotated[
+    Union[
+        TablePlaneConstraintSpec,
+        PositionPinConstraintSpec,
+        CoaxialConstraintSpec,
+        AxialDistanceConstraintSpec,
+        MirrorReflectionConstraintSpec,
+    ],
+    Field(discriminator="type"),
+]
 
 
 class CADSolveRequest(BaseModel):
@@ -287,6 +327,28 @@ class SessionNodePatchRequest(BaseModel):
     phase_layers: list[dict[str, Any]] | None = None
 
 
+class BatchNodePoseItem(BaseModel):
+    id: str
+    pose: dict[str, float]
+
+
+class SessionBatchNodesPatchRequest(BaseModel):
+    updates: list[BatchNodePoseItem]
+    sync_position_pins: bool = True
+
+
+class SessionBatchNodesDeleteRequest(BaseModel):
+    node_ids: list[str]
+
+
+class SessionBenchPatchRequest(BaseModel):
+    widthMm: float | None = None
+    heightMm: float | None = None
+    gridPitchMm: float | None = None
+    postHeightMm: float | None = None
+    unitSystem: Literal["metric", "imperial"] | None = None
+
+
 class AlignToTargetRequest(BaseModel):
     node_id: str
     target_node_id: str
@@ -312,6 +374,11 @@ class SessionConstraintPatchRequest(BaseModel):
     enabled: bool | None = None
     distance_mm: float | None = None
     bend_angle_deg: float | None = None
+    height_mm: float | None = None
+    snap_grid_mm: float | None = None
+    x_mm: float | None = None
+    y_mm: float | None = None
+    z_mm: float | None = None
     weight: float | None = None
 
 
@@ -504,6 +571,49 @@ async def session_add_node(req: SessionNodeAddRequest) -> dict[str, Any]:
     return snap
 
 
+@app.patch("/api/v1/session/bench")
+async def session_patch_bench(req: SessionBenchPatchRequest) -> dict[str, Any]:
+    try:
+        snap = session.patch_bench(
+            width_mm=req.widthMm,
+            height_mm=req.heightMm,
+            grid_pitch_mm=req.gridPitchMm,
+            post_height_mm=req.postHeightMm,
+            unit_system=req.unitSystem,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    await ws_hub.broadcast(snap)
+    return snap
+
+
+@app.patch("/api/v1/session/nodes/batch")
+async def session_batch_patch_nodes(req: SessionBatchNodesPatchRequest) -> dict[str, Any]:
+    try:
+        snap = session.batch_patch_nodes(
+            updates=[item.model_dump() for item in req.updates],
+            sync_position_pins=req.sync_position_pins,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    await ws_hub.broadcast(snap)
+    return snap
+
+
+@app.post("/api/v1/session/nodes/batch-delete")
+async def session_batch_delete_nodes(req: SessionBatchNodesDeleteRequest) -> dict[str, Any]:
+    try:
+        snap = session.remove_nodes(req.node_ids)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    await ws_hub.broadcast(snap)
+    return snap
+
+
 @app.patch("/api/v1/session/nodes/{node_id}")
 async def session_patch_node(node_id: str, req: SessionNodePatchRequest) -> dict[str, Any]:
     try:
@@ -550,7 +660,7 @@ async def session_delete_node(node_id: str) -> dict[str, Any]:
 @app.post("/api/v1/session/constraints")
 async def session_add_constraint(req: ConstraintSpec) -> dict[str, Any]:
     try:
-        snap = session.add_constraint(req.model_dump())
+        snap = session.add_constraint(req.model_dump(exclude_none=True))
     except (KeyError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     await ws_hub.broadcast(snap)
@@ -568,6 +678,13 @@ async def session_patch_constraint(
             distance_mm=req.distance_mm,
             bend_angle_deg=req.bend_angle_deg,
             clear_bend_angle=("bend_angle_deg" in req.model_fields_set and req.bend_angle_deg is None),
+            height_mm=req.height_mm,
+            snap_grid_mm=req.snap_grid_mm,
+            clear_snap_grid=("snap_grid_mm" in req.model_fields_set and req.snap_grid_mm is None),
+            x_mm=req.x_mm,
+            y_mm=req.y_mm,
+            z_mm=req.z_mm,
+            clear_z=("z_mm" in req.model_fields_set and req.z_mm is None),
             weight=req.weight,
         )
     except KeyError as exc:
@@ -1158,17 +1275,23 @@ MCP_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "add_constraint",
-        "description": "Add a geometric constraint (coaxial, axial_distance, mirror_reflection, table_plane) and solve.",
+        "description": "Add a descriptive geometric constraint (table_plane, position_pin, coaxial, axial_distance, mirror_reflection) and solve. For mirror_reflection, bend_angle_deg = 180 - 2 * incidence_angle_deg.",
         "inputSchema": {
             "type": "object",
             "required": ["type"],
             "properties": {
-                "type": {"type": "string", "enum": ["table_plane", "coaxial", "axial_distance", "mirror_reflection"]},
+                "type": {"type": "string", "enum": ["table_plane", "position_pin", "coaxial", "axial_distance", "mirror_reflection"]},
                 "node_id": {"type": "string"},
+                "height_mm": {"type": "number"},
+                "snap_grid_mm": {"type": "number"},
+                "x_mm": {"type": "number"},
+                "y_mm": {"type": "number"},
+                "z_mm": {"type": "number"},
                 "node_a": {"type": "string"},
                 "port_a": {"type": "string"},
                 "node_b": {"type": "string"},
                 "port_b": {"type": "string"},
+                "anti_parallel": {"type": "boolean"},
                 "distance_mm": {"type": "number"},
                 "in_node": {"type": "string"},
                 "in_port": {"type": "string"},
@@ -1177,12 +1300,13 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "out_node": {"type": "string"},
                 "out_port": {"type": "string"},
                 "bend_angle_deg": {"type": "number"},
+                "weight": {"type": "number"},
             },
         },
     },
     {
         "name": "patch_constraint",
-        "description": "Enable/suppress a constraint or update axial_distance target distance_mm.",
+        "description": "Enable/suppress a constraint or update its geometric parameters (distance_mm, bend_angle_deg, height_mm, snap_grid_mm, x_mm/y_mm/z_mm). Pass null for bend_angle_deg, snap_grid_mm, or z_mm to clear.",
         "inputSchema": {
             "type": "object",
             "required": ["constraint_id"],
@@ -1190,6 +1314,13 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "constraint_id": {"type": "string"},
                 "enabled": {"type": "boolean"},
                 "distance_mm": {"type": "number"},
+                "bend_angle_deg": {"type": ["number", "null"]},
+                "height_mm": {"type": "number"},
+                "snap_grid_mm": {"type": ["number", "null"]},
+                "x_mm": {"type": "number"},
+                "y_mm": {"type": "number"},
+                "z_mm": {"type": ["number", "null"]},
+                "weight": {"type": "number"},
             },
         },
     },
@@ -1547,6 +1678,14 @@ async def mcp_endpoint(req: MCPRequest) -> dict[str, Any]:
                 enabled=args.get("enabled"),
                 distance_mm=args.get("distance_mm"),
                 bend_angle_deg=args.get("bend_angle_deg"),
+                clear_bend_angle=("bend_angle_deg" in args and args["bend_angle_deg"] is None),
+                height_mm=args.get("height_mm"),
+                snap_grid_mm=args.get("snap_grid_mm"),
+                clear_snap_grid=("snap_grid_mm" in args and args["snap_grid_mm"] is None),
+                x_mm=args.get("x_mm"),
+                y_mm=args.get("y_mm"),
+                z_mm=args.get("z_mm"),
+                clear_z=("z_mm" in args and args["z_mm"] is None),
                 weight=args.get("weight"),
             )
             mutated = True

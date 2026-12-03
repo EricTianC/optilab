@@ -29,6 +29,7 @@ from optilab.cad.constraints import (
     OpticalBenchAssembly,
     POLARIZATION_KINDS,
     PolarizationKind,
+    PositionPinConstraint,
     TablePlaneConstraint,
     make_aperture,
     make_beamsplitter,
@@ -393,6 +394,95 @@ def validate_node_param(kind: str, key: str, value: float) -> float:
     return val
 
 
+def normalize_constraint_dict(raw: dict[str, Any]) -> dict[str, Any]:
+    """Strip irrelevant/null fields and validate canonical per-type constraint payload."""
+    ctype = raw.get("type")
+    out: dict[str, Any] = {}
+    if raw.get("id"):
+        out["id"] = str(raw["id"])
+    out["type"] = ctype
+    out["enabled"] = bool(raw.get("enabled", True))
+    weight = float(raw.get("weight", 1.0))
+    if not math.isfinite(weight) or weight <= 0.0:
+        raise ValueError("weight must be a positive finite number.")
+
+    if ctype == "table_plane":
+        if not raw.get("node_id"):
+            raise ValueError("table_plane constraint requires node_id.")
+        height_mm = float(raw.get("height_mm", 100.0))
+        if not math.isfinite(height_mm):
+            raise ValueError("height_mm must be finite.")
+        out["node_id"] = str(raw["node_id"])
+        out["height_mm"] = height_mm
+        snap = raw.get("snap_grid_mm")
+        if snap is not None:
+            snap_val = float(snap)
+            if not math.isfinite(snap_val) or snap_val <= 0.0:
+                raise ValueError("snap_grid_mm must be > 0.")
+            out["snap_grid_mm"] = snap_val
+    elif ctype == "position_pin":
+        if not raw.get("node_id"):
+            raise ValueError("position_pin constraint requires node_id.")
+        if raw.get("x_mm") is None or raw.get("y_mm") is None:
+            raise ValueError("position_pin constraint requires x_mm and y_mm.")
+        x_mm, y_mm = float(raw["x_mm"]), float(raw["y_mm"])
+        if not (math.isfinite(x_mm) and math.isfinite(y_mm)):
+            raise ValueError("position_pin coordinates must be finite.")
+        out["node_id"] = str(raw["node_id"])
+        out["x_mm"] = x_mm
+        out["y_mm"] = y_mm
+        if raw.get("z_mm") is not None:
+            z_mm = float(raw["z_mm"])
+            if not math.isfinite(z_mm):
+                raise ValueError("position_pin z_mm must be finite.")
+            out["z_mm"] = z_mm
+    elif ctype == "coaxial":
+        for req in ("node_a", "port_a", "node_b", "port_b"):
+            if not raw.get(req):
+                raise ValueError(f"coaxial constraint requires {req}.")
+        out["node_a"] = str(raw["node_a"])
+        out["port_a"] = str(raw["port_a"])
+        out["node_b"] = str(raw["node_b"])
+        out["port_b"] = str(raw["port_b"])
+        if not bool(raw.get("anti_parallel", True)):
+            out["anti_parallel"] = False
+    elif ctype == "axial_distance":
+        for req in ("node_a", "port_a", "node_b", "port_b"):
+            if not raw.get(req):
+                raise ValueError(f"axial_distance constraint requires {req}.")
+        if raw.get("distance_mm") is None:
+            raise ValueError("axial_distance constraint requires distance_mm.")
+        dist = float(raw["distance_mm"])
+        if not math.isfinite(dist) or dist <= 0.0:
+            raise ValueError("distance_mm must be > 0.")
+        out["node_a"] = str(raw["node_a"])
+        out["port_a"] = str(raw["port_a"])
+        out["node_b"] = str(raw["node_b"])
+        out["port_b"] = str(raw["port_b"])
+        out["distance_mm"] = dist
+    elif ctype == "mirror_reflection":
+        for req in ("in_node", "in_port", "mirror_node", "mirror_port", "out_node", "out_port"):
+            if not raw.get(req):
+                raise ValueError(f"mirror_reflection constraint requires {req}.")
+        out["in_node"] = str(raw["in_node"])
+        out["in_port"] = str(raw["in_port"])
+        out["mirror_node"] = str(raw["mirror_node"])
+        out["mirror_port"] = str(raw["mirror_port"])
+        out["out_node"] = str(raw["out_node"])
+        out["out_port"] = str(raw["out_port"])
+        if raw.get("bend_angle_deg") is not None:
+            bend = float(raw["bend_angle_deg"])
+            if not math.isfinite(bend) or not (0.0 < bend < 180.0):
+                raise ValueError("bend_angle_deg must be in (0, 180).")
+            out["bend_angle_deg"] = bend
+    else:
+        raise ValueError(f"Unsupported constraint type: {ctype}")
+
+    if abs(weight - 1.0) > 1e-12:
+        out["weight"] = weight
+    return out
+
+
 def build_assembly_from_dicts(
     nodes: list[dict[str, Any]],
     constraints: list[dict[str, Any]],
@@ -526,6 +616,18 @@ def build_assembly_from_dicts(
                     weight=w,
                 )
             )
+        elif ctype == "position_pin":
+            if cs.get("x_mm") is None or cs.get("y_mm") is None:
+                raise ValueError("position_pin constraint requires x_mm and y_mm")
+            assembly.add_constraint(
+                PositionPinConstraint(
+                    node_id=cs["node_id"],
+                    x_mm=float(cs["x_mm"]),
+                    y_mm=float(cs["y_mm"]),
+                    z_mm=float(cs["z_mm"]) if cs.get("z_mm") is not None else None,
+                    weight=w,
+                )
+            )
         elif ctype == "coaxial":
             assembly.add_constraint(
                 CoaxialConstraint(
@@ -585,6 +687,7 @@ def _solve_or_freeze_assembly(proj: dict[str, Any]) -> tuple[OpticalBenchAssembl
             "jacobian_rank": 0,
             "dof_remaining": 0,
             "conflicting_constraints": [],
+            "unconstrained_modes": [],
             "poses": {nid: n.pose.to_dict() for nid, n in assembly.nodes.items()},
             "geometry_frozen": True,
         },
@@ -895,14 +998,16 @@ class SharedProjectSession:
             draft["workflow_stage"] = _normalize_workflow_stage(project_dict.get("workflow_stage", "design"))
             draft["bench"] = project_dict.get("bench", draft["bench"])
             draft["nodes"] = copy.deepcopy(project_dict["nodes"])
-            norm_constraints = copy.deepcopy(project_dict["constraints"])
+            norm_constraints: list[dict[str, Any]] = []
             seen_cids: set[str] = set()
-            for idx, c in enumerate(norm_constraints):
-                cid = c.get("id")
+            for idx, c in enumerate(project_dict["constraints"]):
+                nc = normalize_constraint_dict(c)
+                cid = nc.get("id")
                 if not cid or cid in seen_cids:
                     cid = f"c_{idx + 1}_{uuid.uuid4().hex[:4]}"
-                    c["id"] = cid
+                    nc["id"] = cid
                 seen_cids.add(cid)
+                norm_constraints.append(nc)
             draft["constraints"] = norm_constraints
         return self._apply_mutation(action_label, mutator, record_history=record_history)
 
@@ -1073,6 +1178,119 @@ class SharedProjectSession:
                     self._hardware.bump_slm_revision()
 
         return self._apply_mutation(f"patch_node:{node_id}", mutator)
+
+    def batch_patch_nodes(
+        self,
+        updates: list[dict[str, Any]],
+        sync_position_pins: bool = True,
+    ) -> dict[str, Any]:
+        if not updates:
+            return self.get_snapshot()
+
+        def mutator(draft: dict[str, Any]) -> None:
+            if _normalize_workflow_stage(draft.get("workflow_stage", "design")) != "design":
+                raise ValueError(_FROZEN_STAGE_ERROR)
+            node_map = {n["id"]: n for n in draft["nodes"]}
+            updated_ids: set[str] = set()
+            for item in updates:
+                nid = str(item["id"])
+                pose = item.get("pose") or {}
+                node = node_map.get(nid)
+                if node is None:
+                    raise KeyError(f"Unknown node_id '{nid}'.")
+                if node.get("fixed"):
+                    continue
+                for axis in ("x", "y", "z", "rx", "ry", "rz"):
+                    if axis in pose and pose[axis] is not None:
+                        val = float(pose[axis])
+                        if not math.isfinite(val):
+                            raise ValueError(f"Non-finite pose value for {nid}.{axis}.")
+                        node["pose"][axis] = val
+                updated_ids.add(nid)
+
+            if sync_position_pins and updated_ids:
+                for c in draft["constraints"]:
+                    if c.get("type") == "position_pin" and c.get("enabled", True) and c.get("node_id") in updated_ids:
+                        node = node_map[c["node_id"]]
+                        c["x_mm"] = float(node["pose"]["x"])
+                        c["y_mm"] = float(node["pose"]["y"])
+                        if "z_mm" in c and c["z_mm"] is not None:
+                            c["z_mm"] = float(node["pose"]["z"])
+
+        return self._apply_mutation(f"batch_patch_nodes:{len(updates)}", mutator)
+
+    def remove_nodes(self, node_ids: list[str]) -> dict[str, Any]:
+        targets = {str(nid) for nid in node_ids if nid}
+        if not targets:
+            return self.get_snapshot()
+
+        def mutator(draft: dict[str, Any]) -> None:
+            if _normalize_workflow_stage(draft.get("workflow_stage", "design")) != "design":
+                raise ValueError(_FROZEN_STAGE_ERROR)
+            existing = {n["id"] for n in draft["nodes"]}
+            missing = targets - existing
+            if missing:
+                raise KeyError(f"Unknown node_id(s): {', '.join(sorted(missing))}")
+            draft["nodes"] = [n for n in draft["nodes"] if n["id"] not in targets]
+            kept: list[dict[str, Any]] = []
+            for c in draft["constraints"]:
+                ctype = c["type"]
+                if ctype in ("table_plane", "position_pin") and c.get("node_id") in targets:
+                    continue
+                if ctype == "mirror_reflection" and any(
+                    c.get(k) in targets for k in ("in_node", "mirror_node", "out_node")
+                ):
+                    continue
+                if ctype in ("coaxial", "axial_distance") and any(
+                    c.get(k) in targets for k in ("node_a", "node_b")
+                ):
+                    continue
+                kept.append(c)
+            draft["constraints"] = kept
+
+        return self._apply_mutation(f"remove_nodes:{len(targets)}", mutator)
+
+    def patch_bench(
+        self,
+        width_mm: float | None = None,
+        height_mm: float | None = None,
+        grid_pitch_mm: float | None = None,
+        post_height_mm: float | None = None,
+        unit_system: str | None = None,
+    ) -> dict[str, Any]:
+        def mutator(draft: dict[str, Any]) -> None:
+            is_frozen = _normalize_workflow_stage(draft.get("workflow_stage", "design")) != "design"
+            bench = dict(draft.get("bench") or {})
+            if width_mm is not None:
+                val = float(width_mm)
+                if not math.isfinite(val) or not (300.0 <= val <= 6000.0):
+                    raise ValueError("Bench widthMm must be between 300 and 6000 mm.")
+                bench["widthMm"] = val
+            if height_mm is not None:
+                val = float(height_mm)
+                if not math.isfinite(val) or not (300.0 <= val <= 4000.0):
+                    raise ValueError("Bench heightMm must be between 300 and 4000 mm.")
+                bench["heightMm"] = val
+            if grid_pitch_mm is not None:
+                val = float(grid_pitch_mm)
+                if not math.isfinite(val) or not (5.0 <= val <= 100.0):
+                    raise ValueError("Bench gridPitchMm must be between 5 and 100 mm.")
+                bench["gridPitchMm"] = val
+            if post_height_mm is not None:
+                if is_frozen:
+                    raise ValueError(_FROZEN_STAGE_ERROR)
+                val = float(post_height_mm)
+                if not math.isfinite(val) or not (10.0 <= val <= 500.0):
+                    raise ValueError("Bench postHeightMm must be between 10 and 500 mm.")
+                bench["postHeightMm"] = val
+            if unit_system is not None:
+                if unit_system not in ("metric", "imperial"):
+                    raise ValueError("Bench unitSystem must be 'metric' or 'imperial'.")
+                bench["unitSystem"] = unit_system
+            draft["bench"] = bench
+
+        return self._apply_mutation("patch_bench", mutator)
+
     def remove_node(self, node_id: str) -> dict[str, Any]:
         def mutator(draft: dict[str, Any]) -> None:
             if _normalize_workflow_stage(draft.get("workflow_stage", "design")) != "design":
@@ -1083,7 +1301,7 @@ class SharedProjectSession:
             kept: list[dict[str, Any]] = []
             for c in draft["constraints"]:
                 ctype = c["type"]
-                if ctype == "table_plane" and c.get("node_id") == node_id:
+                if ctype in ("table_plane", "position_pin") and c.get("node_id") == node_id:
                     continue
                 if ctype == "mirror_reflection" and node_id in (
                     c.get("in_node"),
@@ -1105,7 +1323,7 @@ class SharedProjectSession:
         def mutator(draft: dict[str, Any]) -> None:
             if _normalize_workflow_stage(draft.get("workflow_stage", "design")) != "design":
                 raise ValueError(_FROZEN_STAGE_ERROR)
-            c_copy = copy.deepcopy(constraint)
+            c_copy = normalize_constraint_dict(constraint)
             existing_ids = {c["id"] for c in draft["constraints"]}
             if not c_copy.get("id"):
                 idx = 1
@@ -1114,7 +1332,6 @@ class SharedProjectSession:
                 c_copy["id"] = f"c_{idx}"
             elif c_copy["id"] in existing_ids:
                 raise ValueError(f"Duplicate constraint id '{c_copy['id']}'.")
-            c_copy.setdefault("enabled", True)
             draft["constraints"].append(c_copy)
 
         return self._apply_mutation(f"add_constraint:{constraint.get('type', '')}", mutator)
@@ -1126,30 +1343,58 @@ class SharedProjectSession:
         distance_mm: float | None = None,
         bend_angle_deg: float | None = None,
         clear_bend_angle: bool = False,
+        height_mm: float | None = None,
+        snap_grid_mm: float | None = None,
+        clear_snap_grid: bool = False,
+        x_mm: float | None = None,
+        y_mm: float | None = None,
+        z_mm: float | None = None,
+        clear_z: bool = False,
         weight: float | None = None,
     ) -> dict[str, Any]:
         def mutator(draft: dict[str, Any]) -> None:
             if _normalize_workflow_stage(draft.get("workflow_stage", "design")) != "design":
                 raise ValueError(_FROZEN_STAGE_ERROR)
-            c = next((item for item in draft["constraints"] if item["id"] == constraint_id), None)
-            if c is None:
+            idx = next((i for i, item in enumerate(draft["constraints"]) if item["id"] == constraint_id), None)
+            if idx is None:
                 raise KeyError(f"Unknown constraint_id '{constraint_id}'.")
+            c = dict(draft["constraints"][idx])
             if enabled is not None:
                 c["enabled"] = bool(enabled)
             if distance_mm is not None:
                 if c["type"] != "axial_distance":
                     raise ValueError(f"Constraint '{constraint_id}' is not axial_distance.")
-                val = float(distance_mm)
-                if not math.isfinite(val) or val <= 0.0:
-                    raise ValueError("distance_mm must be > 0.")
-                c["distance_mm"] = val
-            if c["type"] == "mirror_reflection":
+                c["distance_mm"] = float(distance_mm)
+            if clear_bend_angle or bend_angle_deg is not None:
+                if c["type"] != "mirror_reflection":
+                    raise ValueError(f"Constraint '{constraint_id}' is not mirror_reflection.")
                 if clear_bend_angle:
-                    c["bend_angle_deg"] = None
-                elif bend_angle_deg is not None:
+                    c.pop("bend_angle_deg", None)
+                else:
                     c["bend_angle_deg"] = float(bend_angle_deg)
+            if height_mm is not None or clear_snap_grid or snap_grid_mm is not None:
+                if c["type"] != "table_plane":
+                    raise ValueError(f"Constraint '{constraint_id}' is not table_plane.")
+                if height_mm is not None:
+                    c["height_mm"] = float(height_mm)
+                if clear_snap_grid:
+                    c.pop("snap_grid_mm", None)
+                elif snap_grid_mm is not None:
+                    c["snap_grid_mm"] = float(snap_grid_mm)
+            if x_mm is not None or y_mm is not None or clear_z or z_mm is not None:
+                if c["type"] != "position_pin":
+                    raise ValueError(f"Constraint '{constraint_id}' is not position_pin.")
+                if x_mm is not None:
+                    c["x_mm"] = float(x_mm)
+                if y_mm is not None:
+                    c["y_mm"] = float(y_mm)
+                if clear_z:
+                    c.pop("z_mm", None)
+                elif z_mm is not None:
+                    c["z_mm"] = float(z_mm)
             if weight is not None:
                 c["weight"] = float(weight)
+            draft["constraints"][idx] = normalize_constraint_dict(c)
 
         return self._apply_mutation(f"patch_constraint:{constraint_id}", mutator)
 

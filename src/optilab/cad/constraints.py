@@ -369,6 +369,36 @@ class TablePlaneConstraint(GeometricConstraint):
 
 
 @dataclass
+class PositionPinConstraint(GeometricConstraint):
+    """Pin a component's world position (x, y, optional z) while leaving orientation free."""
+
+    node_id: str
+    x_mm: float
+    y_mm: float
+    z_mm: float | None = None
+    weight: float = 1.0
+
+    @property
+    def name(self) -> str:
+        z_part = f", z={self.z_mm:g}" if self.z_mm is not None else ""
+        return f"PositionPin({self.node_id}, x={self.x_mm:g}, y={self.y_mm:g}{z_part}mm)"
+
+    def validate(self, nodes: dict[str, InstrumentNode]) -> None:
+        if self.node_id not in nodes:
+            raise KeyError(f"Unknown node_id '{self.node_id}' in {self.name}")
+        vals = [self.x_mm, self.y_mm] + ([self.z_mm] if self.z_mm is not None else [])
+        if not all(np.isfinite(vals)):
+            raise ValueError(f"Non-finite coordinates in {self.name}")
+
+    def residual(self, nodes: dict[str, InstrumentNode], transforms: dict[str, np.ndarray]) -> np.ndarray:
+        t = transforms[self.node_id][:3, 3]
+        res = [t[0] - self.x_mm, t[1] - self.y_mm]
+        if self.z_mm is not None:
+            res.append(t[2] - self.z_mm)
+        return self.weight * np.asarray(res, dtype=np.float64)
+
+
+@dataclass
 class CoaxialConstraint(GeometricConstraint):
     """Align two optical ports onto the same optical axis (anti-parallel mating by default)."""
 
@@ -437,13 +467,21 @@ class AxialDistanceConstraint(GeometricConstraint):
         pb = nodes[self.node_b].world_port_position(self.port_b, Tb)
         db = nodes[self.node_b].world_port_direction(self.port_b, Tb)
 
-        if nodes[self.node_a].kind in ("mirror", "slm", "beamsplitter") and self.port_a == "normal":
+        dp = pb - pa
+        if self.port_a == "normal" and self.port_b == "normal":
+            # Cascaded reflection between two reflective surfaces: use Euclidean chord length
+            axial_dist = float(np.linalg.norm(dp))
+        elif self.port_a == "normal":
             axis = -db
-        elif self.port_a == "in":
+            axial_dist = float(np.dot(dp, axis))
+        elif self.port_a == "in" and self.port_b == "in":
+            # Both ports face upstream (-optical_axis), so downstream displacement is along -da
             axis = -da
+            axial_dist = float(np.dot(dp, axis))
         else:
+            # out -> {in, out, normal} and reversed in -> {out, normal}: da points toward port_b
             axis = da
-        axial_dist = float(np.dot(pb - pa, axis))
+            axial_dist = float(np.dot(dp, axis))
         return np.array([self.weight * (axial_dist - self.distance_mm)], dtype=np.float64)
 
 
@@ -577,6 +615,24 @@ class EscapedRay:
 
 
 @dataclass
+class UnconstrainedMode:
+    """Structured summary of an unconstrained DoF subspace from Jacobian SVD."""
+
+    kind: Literal["rigid_body", "node_free", "coupled"]
+    dof: int
+    node_ids: list[str]
+    label: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "kind": self.kind,
+            "dof": int(self.dof),
+            "node_ids": list(self.node_ids),
+            "label": self.label,
+        }
+
+
+@dataclass
 class ConstraintSolveReport:
     """Diagnostics and convergence report from SE(3) geometric constraint solver."""
 
@@ -589,6 +645,7 @@ class ConstraintSolveReport:
     dof_remaining: int
     conflicting_constraints: list[str]
     poses: dict[str, Pose6D]
+    unconstrained_modes: list[UnconstrainedMode] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -600,8 +657,300 @@ class ConstraintSolveReport:
             "jacobian_rank": self.jacobian_rank,
             "dof_remaining": self.dof_remaining,
             "conflicting_constraints": self.conflicting_constraints,
+            "unconstrained_modes": [m.to_dict() for m in self.unconstrained_modes],
             "poses": {k: v.to_dict() for k, v in self.poses.items()},
         }
+
+
+def _orthonormal_rows(mat: np.ndarray, tol: float = 1e-5) -> np.ndarray:
+    if mat.size == 0 or mat.shape[0] == 0:
+        return np.zeros((0, mat.shape[1]), dtype=np.float64)
+    _, s, Vt = np.linalg.svd(mat, full_matrices=False)
+    keep = int(np.sum(s > tol))
+    return Vt[:keep]
+
+
+def _constraint_node_ids(c: GeometricConstraint) -> list[str]:
+    if isinstance(c, (TablePlaneConstraint, PositionPinConstraint)):
+        return [c.node_id]
+    if isinstance(c, (CoaxialConstraint, AxialDistanceConstraint)):
+        return [c.node_a, c.node_b]
+    if isinstance(c, MirrorReflectionConstraint):
+        return [c.in_node, c.mirror_node, c.out_node]
+    return []
+
+
+def _format_node_free_label(node: InstrumentNode, basis_6: np.ndarray) -> str:
+    """Build a concise Chinese label for a single node's isolated unconstrained subspace."""
+    dof = int(basis_6.shape[0])
+    if dof >= 6:
+        return f"{node.id} 全部自由"
+    axis_energy = np.linalg.norm(basis_6, axis=0)
+    active = [idx for idx in range(6) if axis_energy[idx] > 1e-2]
+    active_set = set(active)
+    if active_set == {0} and node.kind != "mirror":
+        return f"{node.id} 轴向间距"
+    if active_set == {0, 1, 5}:
+        return f"{node.id} 平面位姿"
+    if active_set == {0, 1}:
+        return f"{node.id} 平面位置"
+    if active_set == {5}:
+        return f"{node.id} 偏航角"
+    names = ("x", "y", "z", "θx", "θy", "θz")
+    axis_str = "/".join(names[i] for i in active) if active else f"{dof} DoF"
+    return f"{node.id} {axis_str}"
+
+
+def _classify_unconstrained_modes(
+    nodes: dict[str, InstrumentNode],
+    constraints: list[GeometricConstraint],
+    free_ids: list[str],
+    final_transforms: dict[str, np.ndarray],
+    dof_remaining: int,
+) -> list[UnconstrainedMode]:
+    """Decompose the exact Jacobian nullspace into orthogonal rigid-body, per-node, and coupled modes."""
+    if dof_remaining <= 0 or not free_ids:
+        return []
+    if not constraints:
+        return [
+            UnconstrainedMode(kind="node_free", dof=6, node_ids=[nid], label=f"{nid} 全部自由")
+            for nid in free_ids
+        ]
+
+    # Build a clean right-trivialized Jacobian at the converged poses in length-scaled coords (omega * 50 mm).
+    lever_mm = 50.0
+    n_free = len(free_ids)
+    dim = 6 * n_free
+    scale = np.tile(np.array([1.0, 1.0, 1.0, lever_mm, lever_mm, lever_mm], dtype=np.float64), n_free)
+
+    def eval_res_scaled(u_scaled: np.ndarray) -> np.ndarray:
+        xi_flat = u_scaled / scale
+        T_map = dict(final_transforms)
+        for idx, nid in enumerate(free_ids):
+            xi = xi_flat[6 * idx : 6 * (idx + 1)]
+            if np.any(xi):
+                T_map[nid] = nodes[nid].pose.apply_right_twist(xi).to_matrix()
+        return np.concatenate([c.residual(nodes, T_map) for c in constraints])
+
+    r0 = eval_res_scaled(np.zeros(dim, dtype=np.float64))
+    eps = 1e-6
+    J = np.zeros((r0.size, dim), dtype=np.float64)
+    for col in range(dim):
+        e = np.zeros(dim, dtype=np.float64)
+        e[col] = eps
+        J[:, col] = (eval_res_scaled(e) - eval_res_scaled(-e)) / (2.0 * eps)
+
+    _, svals, Vt = np.linalg.svd(J, full_matrices=True)
+    sigma_max = float(svals[0]) if len(svals) > 0 else 0.0
+    rank_tol = max(1e-7 * sigma_max, 1e-10)
+    rank = int(np.sum(svals > rank_tol))
+    null_basis = Vt[rank:]
+    if null_basis.shape[0] == 0:
+        return []
+
+    # Partition free_ids into connected components across multi-node constraints
+    free_index = {nid: idx for idx, nid in enumerate(free_ids)}
+    adj: dict[str, set[str]] = {nid: set() for nid in nodes}
+    for c in constraints:
+        nids = _constraint_node_ids(c)
+        for a in nids:
+            for b in nids:
+                if a != b and a in adj and b in adj:
+                    adj[a].add(b)
+
+    visited: set[str] = set()
+    components: list[tuple[list[str], bool]] = []
+    for nid in free_ids:
+        if nid in visited:
+            continue
+        stack = [nid]
+        comp_all: list[str] = []
+        while stack:
+            cur = stack.pop()
+            if cur in visited:
+                continue
+            visited.add(cur)
+            comp_all.append(cur)
+            for nb in adj.get(cur, ()):
+                if nb not in visited:
+                    stack.append(nb)
+        comp_free = [x for x in free_ids if x in set(comp_all)]
+        has_fixed_anchor = any(nodes[x].fixed for x in comp_all)
+        components.append((comp_free, has_fixed_anchor))
+
+    modes: list[UnconstrainedMode] = []
+    free_mirror_constraints = [
+        c for c in constraints if isinstance(c, MirrorReflectionConstraint) and c.bend_angle_deg is None
+    ]
+
+    for comp_free, has_fixed_anchor in components:
+        comp_cols: list[int] = []
+        for nid in comp_free:
+            idx = free_index[nid]
+            comp_cols.extend(range(6 * idx, 6 * (idx + 1)))
+        comp_cols_arr = np.asarray(comp_cols, dtype=int)
+        other_cols_arr = np.asarray([c for c in range(dim) if c not in set(comp_cols)], dtype=int)
+
+        # Restrict nullspace to this connected component
+        if other_cols_arr.size > 0:
+            _, s_o, Vt_o = np.linalg.svd(null_basis[:, other_cols_arr].T, full_matrices=True)
+            zero_mask = np.ones(null_basis.shape[0], dtype=bool)
+            zero_mask[: len(s_o)] = s_o <= 1e-4
+            comp_null = _orthonormal_rows(Vt_o[zero_mask] @ null_basis)[:, comp_cols_arr]
+        else:
+            comp_null = null_basis[:, comp_cols_arr]
+
+        comp_null = _orthonormal_rows(comp_null)
+        if comp_null.shape[0] == 0:
+            continue
+
+        if len(comp_free) == 1:
+            nid = comp_free[0]
+            modes.append(
+                UnconstrainedMode(
+                    kind="node_free",
+                    dof=int(comp_null.shape[0]),
+                    node_ids=[nid],
+                    label=_format_node_free_label(nodes[nid], comp_null),
+                )
+            )
+            continue
+
+        # 1. Exact global rigid-body modes for ungrounded multi-node components
+        rb_basis = np.zeros((0, 6 * len(comp_free)), dtype=np.float64)
+        if not has_fixed_anchor:
+            centroid = np.mean([final_transforms[nid][:3, 3] for nid in comp_free], axis=0)
+            generators: list[tuple[str, np.ndarray, np.ndarray]] = [
+                ("x", np.array([1.0, 0.0, 0.0]), np.zeros(3)),
+                ("y", np.array([0.0, 1.0, 0.0]), np.zeros(3)),
+                ("z", np.array([0.0, 0.0, 1.0]), np.zeros(3)),
+                ("θx", np.zeros(3), np.array([1.0, 0.0, 0.0])),
+                ("θy", np.zeros(3), np.array([0.0, 1.0, 0.0])),
+                ("θz", np.zeros(3), np.array([0.0, 0.0, 1.0])),
+            ]
+            rb_vecs: list[np.ndarray] = []
+            rb_axes: list[str] = []
+            for ax_label, dv, dw in generators:
+                g = np.zeros(6 * len(comp_free), dtype=np.float64)
+                for local_i, nid in enumerate(comp_free):
+                    R_i = final_transforms[nid][:3, :3]
+                    t_i = final_transforms[nid][:3, 3]
+                    rho_i = R_i.T @ (dv + np.cross(dw, t_i - centroid))
+                    omega_i = R_i.T @ dw
+                    g[6 * local_i : 6 * local_i + 3] = rho_i
+                    g[6 * local_i + 3 : 6 * local_i + 6] = lever_mm * omega_i
+                g_norm = float(np.linalg.norm(g))
+                if g_norm < 1e-12:
+                    continue
+                g_hat = g / g_norm
+                proj = comp_null.T @ (comp_null @ g_hat)
+                if float(np.linalg.norm(g_hat - proj)) < 1e-3:
+                    rb_vecs.append(g_hat)
+                    rb_axes.append(ax_label)
+            if rb_vecs:
+                rb_basis = _orthonormal_rows(np.vstack(rb_vecs))
+                rb_dof = int(rb_basis.shape[0])
+                if rb_dof > 0:
+                    ax_summary = "6 DoF" if rb_dof >= 6 else "/".join(rb_axes)
+                    modes.append(
+                        UnconstrainedMode(
+                            kind="rigid_body",
+                            dof=rb_dof,
+                            node_ids=list(comp_free),
+                            label=f"全局基准未固定 ({ax_summary})",
+                        )
+                    )
+
+        # 2. Isolated single-node modes inside comp_null (independent of rigid-body gauge)
+        node_bases: list[np.ndarray] = []
+        isolated_nodes: set[str] = set()
+        for local_i, nid in enumerate(comp_free):
+            node_cols = list(range(6 * local_i, 6 * (local_i + 1)))
+            other_local = [c for c in range(6 * len(comp_free)) if c not in set(node_cols)]
+            _, s_l, Vt_l = np.linalg.svd(comp_null[:, other_local].T, full_matrices=True)
+            z_mask = np.ones(comp_null.shape[0], dtype=bool)
+            z_mask[: len(s_l)] = s_l <= 1e-4
+            if not np.any(z_mask):
+                continue
+            V_node = _orthonormal_rows(Vt_l[z_mask] @ comp_null)
+            if V_node.shape[0] == 0:
+                continue
+            isolated_nodes.add(nid)
+            node_bases.append(V_node)
+            modes.append(
+                UnconstrainedMode(
+                    kind="node_free",
+                    dof=int(V_node.shape[0]),
+                    node_ids=[nid],
+                    label=_format_node_free_label(nodes[nid], V_node[:, node_cols]),
+                )
+            )
+
+        # 3. Remaining coupled internal modes (gauge-fixed to a non-isolated reference node when ungrounded)
+        explained_parts = ([rb_basis] if rb_basis.shape[0] > 0 else []) + node_bases
+        B_explained = (
+            _orthonormal_rows(np.vstack(explained_parts))
+            if explained_parts
+            else np.zeros((0, 6 * len(comp_free)), dtype=np.float64)
+        )
+        rem_dof = int(comp_null.shape[0]) - int(B_explained.shape[0])
+        if rem_dof > 0:
+            rem = comp_null
+            if rb_basis.shape[0] > 0:
+                # Gauge-fix rigid-body motion by holding one non-isolated node stationary
+                ref_idx = next(
+                    (i for i, nid in enumerate(comp_free) if nid not in isolated_nodes),
+                    0,
+                )
+                ref_cols = list(range(6 * ref_idx, 6 * (ref_idx + 1)))
+                _, s_r, Vt_r = np.linalg.svd(comp_null[:, ref_cols].T, full_matrices=True)
+                z_r = np.ones(comp_null.shape[0], dtype=bool)
+                z_r[: len(s_r)] = s_r <= 1e-4
+                gauge_null = _orthonormal_rows(Vt_r[z_r] @ comp_null)
+                if gauge_null.shape[0] >= rem_dof + sum(b.shape[0] for b in node_bases):
+                    rem = gauge_null
+                else:
+                    rem = _orthonormal_rows(comp_null - (comp_null @ rb_basis.T) @ rb_basis)
+            if node_bases:
+                B_nodes = _orthonormal_rows(np.vstack(node_bases))
+                rem = _orthonormal_rows(rem - (rem @ B_nodes.T) @ B_nodes)
+
+            active_nodes: list[str] = []
+            mirror_yaw_nodes: set[str] = set()
+            for local_i, nid in enumerate(comp_free):
+                blk = rem[:, 6 * local_i : 6 * (local_i + 1)]
+                if float(np.linalg.norm(blk)) > 1e-2:
+                    active_nodes.append(nid)
+                if float(np.linalg.norm(blk[:, 5])) > 1e-2:
+                    mirror_yaw_nodes.add(nid)
+
+            matched_mirrors = [
+                mc
+                for mc in free_mirror_constraints
+                if mc.mirror_node in mirror_yaw_nodes and mc.out_node in active_nodes
+            ]
+            if rem_dof == 1 and len(matched_mirrors) == 1:
+                mc = matched_mirrors[0]
+                modes.append(
+                    UnconstrainedMode(
+                        kind="coupled",
+                        dof=1,
+                        node_ids=[mc.mirror_node, mc.out_node],
+                        label=f"{mc.mirror_node} 反射角",
+                    )
+                )
+            else:
+                names = ", ".join(active_nodes[:3]) + ("…" if len(active_nodes) > 3 else "")
+                modes.append(
+                    UnconstrainedMode(
+                        kind="coupled",
+                        dof=rem_dof,
+                        node_ids=active_nodes or list(comp_free),
+                        label=f"{names} 联动自由度",
+                    )
+                )
+
+    return modes
 
 
 class OpticalBenchAssembly:
@@ -635,6 +984,9 @@ class OpticalBenchAssembly:
         base_transforms = {nid: node.pose.to_matrix() for nid, node in self.nodes.items()}
 
         if not free_ids or not self.constraints:
+            unconstrained = _classify_unconstrained_modes(
+                self.nodes, self.constraints, free_ids, base_transforms, dof_total
+            )
             return ConstraintSolveReport(
                 converged=True,
                 iterations=0,
@@ -645,6 +997,7 @@ class OpticalBenchAssembly:
                 dof_remaining=dof_total,
                 conflicting_constraints=[],
                 poses={nid: node.pose for nid, node in self.nodes.items()},
+                unconstrained_modes=unconstrained,
             )
 
         def build_transforms(xi_flat: np.ndarray) -> dict[str, np.ndarray]:
@@ -698,6 +1051,18 @@ class OpticalBenchAssembly:
 
         rms_res = float(np.sqrt(np.mean(sol.fun ** 2))) if sol.fun.size > 0 else 0.0
         converged = bool(max_res <= 1e-4)
+        unconstrained = _classify_unconstrained_modes(
+            self.nodes, self.constraints, free_ids, final_transforms, dof_remaining
+        )
+        if dof_remaining > 0 and not unconstrained:
+            unconstrained = [
+                UnconstrainedMode(
+                    kind="coupled",
+                    dof=dof_remaining,
+                    node_ids=list(free_ids),
+                    label="未归类自由度",
+                )
+            ]
 
         return ConstraintSolveReport(
             converged=converged,
@@ -709,6 +1074,7 @@ class OpticalBenchAssembly:
             dof_remaining=dof_remaining,
             conflicting_constraints=conflicting,
             poses={nid: node.pose for nid, node in self.nodes.items()},
+            unconstrained_modes=unconstrained,
         )
 
     def trace_optical_axis(
