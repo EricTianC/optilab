@@ -407,6 +407,22 @@ class HardwareSelftestRequest(BaseModel):
     smoke_roi_px: list[int] | None = None
 
 
+class EvalRunRequest(BaseModel):
+    evaluator: str
+    params: dict[str, Any] = Field(default_factory=dict)
+    as_gate: bool = False
+
+
+class EvalSelftestRequest(BaseModel):
+    evaluator: str
+    require_selftest: bool = False
+
+
+class EvalRegisterRequest(BaseModel):
+    source_code: str
+    overwrite: bool = False
+
+
 def _resolve_static_ui_dir() -> Path | None:
     if os.environ.get("OPTILAB_SERVE_UI", "1").strip().lower() in ("0", "false", "no"):
         return None
@@ -1330,6 +1346,51 @@ async def session_clear_escalation() -> dict[str, Any]:
     snap = session.clear_human_escalation()
     await ws_hub.broadcast(snap)
     return snap
+
+
+# ----------------------------------------------------------------------
+# Pluggable Read-Only Evaluator Toolbox (`C_toolbox`, T1-T4)
+# ----------------------------------------------------------------------
+
+
+@app.get("/api/v1/evals")
+def api_list_evaluators() -> dict[str, Any]:
+    return session.list_evaluators()
+
+
+@app.post("/api/v1/evals/run")
+def api_run_evaluator(req: EvalRunRequest) -> dict[str, Any]:
+    try:
+        return session.run_evaluator(req.evaluator, params=req.params, as_gate=req.as_gate)
+    except (KeyError, FileNotFoundError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (ValueError, ImportError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/v1/evals/selftest")
+def api_selftest_evaluator(req: EvalSelftestRequest) -> dict[str, Any]:
+    return session.selftest_evaluator(req.evaluator, require_selftest=req.require_selftest)
+
+
+@app.post("/api/v1/evals/register")
+def api_register_evaluator(req: EvalRegisterRequest) -> dict[str, Any]:
+    try:
+        return session.register_evaluator(source_code=req.source_code, overwrite=req.overwrite)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.delete("/api/v1/evals/{name}")
+def api_unregister_evaluator(name: str) -> dict[str, Any]:
+    try:
+        return session.unregister_evaluator(name)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @app.websocket("/api/v1/session/ws")
 async def session_websocket(ws: WebSocket) -> None:
     await ws_hub.connect(ws)
@@ -1769,6 +1830,16 @@ MCP_TOOLS: list[dict[str, Any]] = [
         "description": "Run executable SLM/Camera hardware contract checks (shape, quantization, base correction, auto_exposure=False, dark-frame lock, optional live grating smoke test).",
         "inputSchema": HardwareSelftestRequest.model_json_schema(),
     },
+    {
+        "name": "list_evaluators",
+        "description": "List built-in and registered pluggable read-only evaluators (`C_toolbox`).",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "run_evaluator",
+        "description": "Execute a read-only evaluator against the active bench snapshot with provenance (`project_id`, `revision`, `slm_phase_revision`).",
+        "inputSchema": EvalRunRequest.model_json_schema(),
+    },
 ]
 
 
@@ -2032,6 +2103,11 @@ async def mcp_endpoint(req: MCPRequest) -> dict[str, Any]:
                 smoke_tilt_mrad=st_req.smoke_tilt_mrad,
                 smoke_roi_px=st_req.smoke_roi_px,
             )
+        elif tool_name == "list_evaluators":
+            data = session.list_evaluators()
+        elif tool_name == "run_evaluator":
+            ev_req = EvalRunRequest.model_validate(args)
+            data = session.run_evaluator(ev_req.evaluator, params=ev_req.params, as_gate=ev_req.as_gate)
         else:
             return err(-32602, f"Unknown tool '{tool_name}'.")
     except (KeyError, ValueError, RuntimeError) as exc:

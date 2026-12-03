@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 
-DOC_TOPICS: tuple[str, ...] = ("index", "design", "align", "hardware", "ir", "exit-codes")
+DOC_TOPICS: tuple[str, ...] = ("index", "design", "align", "hardware", "ir", "eval", "exit-codes")
 
 
 def _repo_agent_md_path() -> Path | None:
@@ -31,6 +31,7 @@ Load only the topic you need:
 - `optilab doc align`      — Frozen geometry, orthogonal `error_spec`, 4-tier physical triage, human escalation
 - `optilab doc hardware`   — Linux/Windows real hardware (`local_driver` vs `external_stream`), `hw selftest`, worker
 - `optilab doc ir`         — Exact `optilab apply` transaction op grammar and examples
+- `optilab doc eval`       — Read-only pluggable evaluator toolbox (`C_toolbox`), selftest & register ratchet
 - `optilab doc exit-codes` — Semantic CLI exit codes and HTTP error codes
 
 ## Five Non-Negotiable Facility Invariants
@@ -49,7 +50,7 @@ Load only the topic you need:
     "design": """# OptiLab Contract — Design Stage (`design`)
 
 ## Core Loop
-1. Inspect current state: `optilab digest` (compact) or `optilab registry` (component kinds, ports, bounds).
+1. Inspect current state: `optilab digest` (compact), `optilab show node <ID>` / `show beam` / `show solve` (lossless drill-down), or `optilab registry` (component kinds, ports, bounds).
 2. Prefer atomic multi-step edits via Bench Transaction IR with `--dry-run` before mutating the live bench:
    `optilab apply --file plan.json --dry-run`
    Check `solve.converged`, `solve.dof_remaining`, `solve.conflicting_constraints`, `beam.escaped_rays`, and `warnings`.
@@ -66,7 +67,7 @@ Load only the topic you need:
   inline `in` (-X) and `out` (+X) at local `(0,0,0)`.
 - `mirror`: `normal` (-X).
 - `slm`: `transmissive` (`in`/`out`) or `reflective` (`normal`). Switching `geometry_mode` is allowed ONLY in `design`.
-- `beamsplitter`: `in`, `transmitted`, `reflected`.
+- `beamsplitter`: `normal` (-X, split reflection & transmission handled by ray tracer).
 - `camera`: `in` (-X).
 - `mirror_reflection` bend convention: `bend_angle_deg = 180 - 2 * incidence_angle_deg` (e.g., 90 deg bend = 45 deg incidence).
 - Polarization & coherent interference require `--engine diffraction` (Tier-3); Gaussian and Phase A tolerance are scalar.
@@ -138,10 +139,14 @@ All ops execute atomically on a draft copy; any validation or stage-freeze error
 - `{"op": "add_node", "kind": "laser|lens|collimator|collector|mirror|slm|camera|aperture|beamsplitter|polarizer|half_wave_plate|quarter_wave_plate", "id": "l1", "pose": {"x": 100, "y": 0, "z": 100, "rz": 0}, "fixed": false, "params": {"focal_length_mm": 100}, "geometry_mode": "reflective", "auto_table_plane": true}`
 - `{"op": "patch_node", "node_id": "l1", "pose": {...}, "fixed": true, "params": {...}, "error_spec": {...}, "geometry_mode": "...", "modulation_mode": "...", "phase_layers": [...]}`
 - `{"op": "remove_node", "node_id": "l1"}`  (or `"node_ids": ["l1", "l2"]`)
-- `{"op": "add_constraint", "type": "table_plane|position_pin|coaxial|axial_distance|mirror_reflection", ...}`
-  (also accepts `{"op": "add_constraint", "constraint": {...}}`)
+- `{"op": "add_constraint", "type": "...", ...}` (or `{"op": "add_constraint", "constraint": {...}}`):
+  - `table_plane`: `node_id`, `height_mm` (optional `snap_grid_mm`)
+  - `position_pin`: `node_id`, `x_mm`, `y_mm` (optional `z_mm`)
+  - `coaxial`: `node_a`, `port_a`, `node_b`, `port_b`
+  - `axial_distance`: `node_a`, `port_a`, `node_b`, `port_b`, `distance_mm`
+  - `mirror_reflection`: `in_node`, `in_port`, `mirror_node`, `mirror_port`, `out_node`, `out_port` (optional `bend_angle_deg`)
 - `{"op": "patch_constraint", "constraint_id": "c_1", "enabled": true, "distance_mm": 150.0}`
-  (pass `null` for `bend_angle_deg`, `snap_grid_mm`, or `z_mm` to clear)
+  (pass `null` for `bend_angle_deg` on `mirror_reflection`, `snap_grid_mm` on `table_plane`, or `z_mm` on `position_pin` to clear)
 - `{"op": "remove_constraint", "constraint_id": "c_1"}`
 - `{"op": "align_to_target", "node_id": "m1", "target_node_id": "cam1", "mode": "aim"|"place_target", "branch_id": null}`
 - `{"op": "set_slm_layers", "node_id": "slm1", "layers": [...]}`
@@ -149,8 +154,59 @@ All ops execute atomically on a draft copy; any validation or stage-freeze error
 
 ## Recommended Pattern
 1. `optilab apply --file bench.json --dry-run`
-2. Inspect `digest.solve` (`converged`, `dof_remaining`), `digest.beam.escaped_rays`, and `digest.warnings`.
+2. Inspect `diff`, `digest.solve` (`converged`, `dof_remaining`), `digest.beam.escaped_rays`, and `digest.warnings`.
 3. `optilab apply --file bench.json --expected-revision <REV>`
+""",
+    "eval": """# OptiLab Contract — Pluggable Read-Only Evaluators (`C_toolbox`)
+
+Evaluators are strictly read-only diagnostics/metrics bound to `(project_id, revision, slm_phase_revision)`.
+Built-ins: `bench_integrity`, `beam_merit`, `alignment_readiness`, `spot_array_uniformity`.
+
+## Commands
+- `optilab eval list`
+- `optilab eval run <NAME_OR_PATH> [--params JSON] [--gate] [--out PATH]`
+  (`--gate` exits `2` on failure and rejects non-deterministic/advisory evaluators)
+- `optilab eval selftest <NAME_OR_PATH> [--require-selftest]`
+- `optilab eval register ./my_eval.py [--overwrite]`  (runs selftest ratchet gate first)
+- `optilab eval unregister <NAME>`
+
+## `EvalContext` Fields & Output Schema
+- Read-only fields on `ctx`: `project` (`nodes`, `constraints`, `bench`, `workflow_stage`), `solve_report`, `segments`,
+  `escaped_rays`, `gaussian_result` (`component_reports`, `warnings`), `triage_report`, `hardware_status`,
+  `human_escalation`, `provenance` (`project_id`, `revision`, `workflow_stage`, `slm_phase_revision`).
+- Read-only helpers: `ctx.capture_simulated_frame(...)`, `ctx.load_image_2d(path)` (`.png`/`.bmp`/`.npy`).
+- Fixture helper: `EvalContext.make_fixture(template="laser_lens_camera"|"4f_folded", project=None)`.
+  Note: default `laser_lens_camera` has `laser -> lens -> camera` (no SLM); pass `project={...}` for custom topology tests.
+- `findings` items: `{"severity": "info"|"warning"|"error", "code": "...", "node_id": None, "message": "..."}`.
+
+## Minimal Custom Evaluator (~20 lines)
+```python
+from optilab.evals import EvalContext, Evaluator
+
+def evaluate(ctx: EvalContext, params: dict) -> dict:
+    # Read-only: inspect ctx.project, ctx.gaussian_result, ctx.capture_simulated_frame(), or ctx.load_image_2d(path)
+    nodes = ctx.project.get("nodes", [])
+    return {
+        "passed": len(nodes) > 0,
+        "summary": f"{len(nodes)} node(s) on bench",
+        "metrics": {"node_count": len(nodes)},
+        "findings": [],
+        "artifacts": [],
+    }
+
+def selftest() -> None:
+    res = evaluate(EvalContext.make_fixture(), {})
+    assert res["passed"] is True
+
+EVALUATOR = Evaluator(
+    name="my_custom_check",
+    version="0.1.0",
+    description="Custom optical bench check",
+    deterministic=True,
+    evaluate_fn=evaluate,
+    selftest_fn=selftest,
+)
+```
 """,
     "exit-codes": """# OptiLab CLI Exit Codes
 

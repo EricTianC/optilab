@@ -58,6 +58,16 @@ from optilab.sim.tolerance import (
 from optilab.sim.camera_sim import simulate_camera_capture
 from optilab.devices.bridge import HardwareBridgeManager, HardwareMode
 from optilab.devices.selftest import run_hardware_selftest, selftest_from_specs
+from optilab.evals import (
+    EvalContext,
+    execute_evaluator,
+    list_evaluators as list_toolbox_evaluators,
+    load_evaluator,
+    register_evaluator_source,
+    resolve_eval_dir,
+    selftest_evaluator as run_evaluator_selftest,
+    unregister_evaluator as unregister_toolbox_evaluator,
+)
 from optilab.devices.slm import (
     SLMDevice,
     encode_grayscale_png,
@@ -1730,6 +1740,12 @@ class SharedProjectSession:
                 res["frame_id"] = fid
                 res["raw_url"] = f"/api/v1/session/camera-sim/raw/{fid}"
                 res["png_url"] = f"/api/v1/session/camera-sim/frame/{fid}.png"
+            res["provenance"] = {
+                "project_id": self._project_id,
+                "revision": self._revision,
+                "workflow_stage": _normalize_workflow_stage(self._project.get("workflow_stage", "design")),
+                "slm_phase_revision": self._hardware.slm_phase_revision,
+            }
             return res
 
     def get_cached_camera_frame(self, frame_id: str) -> tuple[Any, int]:
@@ -2128,6 +2144,12 @@ class SharedProjectSession:
                 res["frame_id"] = fid
                 res["raw_url"] = f"/api/v1/session/camera-sim/raw/{fid}"
                 res["png_url"] = f"/api/v1/session/camera-sim/frame/{fid}.png"
+            res["provenance"] = {
+                "project_id": self._project_id,
+                "revision": self._revision,
+                "workflow_stage": _normalize_workflow_stage(self._project.get("workflow_stage", "design")),
+                "slm_phase_revision": self._hardware.slm_phase_revision,
+            }
             return res
 
     def get_active_slm_pattern(
@@ -2730,6 +2752,20 @@ class SharedProjectSession:
                     if n["id"] in solved_poses:
                         n["pose"] = solved_poses[n["id"]]
 
+            base_entry = {
+                "revision": base_rev,
+                "project_id": self._project_id,
+                "project": self._project,
+                "human_escalation": self._human_escalation,
+            }
+            draft_entry = {
+                "revision": base_rev if dry_run else base_rev + 1,
+                "project_id": self._project_id,
+                "project": draft,
+                "human_escalation": self._human_escalation,
+            }
+            tx_diff = compute_project_diff(base_entry, draft_entry, [], truncated=False)
+
             if dry_run:
                 has_laser = any(n.kind == "laser" for n in assembly.nodes.values())
                 escaped_objs: list[EscapedRay] = []
@@ -2766,6 +2802,7 @@ class SharedProjectSession:
                     "ops_count": len(ops),
                     "base_revision": base_rev,
                     "revision": base_rev,
+                    "diff": tx_diff,
                     "digest": digest,
                 }
 
@@ -2786,6 +2823,7 @@ class SharedProjectSession:
                 "ops_count": len(ops),
                 "base_revision": base_rev,
                 "revision": self._revision,
+                "diff": tx_diff,
                 "digest": self._build_digest_locked(),
             }
             if include_snapshot:
@@ -2834,3 +2872,63 @@ class SharedProjectSession:
                 smoke_tilt_mrad=smoke_tilt_mrad,
                 smoke_roi_px=roi_tuple,
             )
+
+    # ------------------------------------------------------------------
+    # Pluggable Read-Only Evaluator Toolbox (`C_toolbox`, T1-T4)
+    # ------------------------------------------------------------------
+
+    @property
+    def eval_dir(self) -> Path:
+        return resolve_eval_dir(self._storage_dir)
+
+    def _build_eval_context_locked(self) -> EvalContext:
+        proj_copy = copy.deepcopy(self._project)
+        hw_status = copy.deepcopy(self._hardware.get_status())
+        provenance = {
+            "project_id": self._project_id,
+            "revision": self._revision,
+            "workflow_stage": _normalize_workflow_stage(proj_copy.get("workflow_stage", "design")),
+            "slm_phase_revision": hw_status.get("slm_phase_revision", 1),
+        }
+        return EvalContext(
+            project=proj_copy,
+            solve_report=copy.deepcopy(self._solve_report or {}),
+            segments=copy.deepcopy(self._segments),
+            escaped_rays=copy.deepcopy(self._escaped_rays),
+            gaussian_result=copy.deepcopy(self._gaussian_result),
+            triage_report=copy.deepcopy(self._triage_report),
+            hardware_status=hw_status,
+            human_escalation=copy.deepcopy(self._human_escalation),
+            provenance=provenance,
+        )
+
+    def list_evaluators(self) -> dict[str, Any]:
+        ed = self.eval_dir
+        return {"eval_dir": str(ed), "evaluators": list_toolbox_evaluators(eval_dir=ed)}
+
+    def run_evaluator(
+        self,
+        evaluator_spec: str,
+        *,
+        params: dict[str, Any] | None = None,
+        as_gate: bool = False,
+    ) -> dict[str, Any]:
+        with self._lock:
+            ctx = self._build_eval_context_locked()
+            ed = self.eval_dir
+        ev, source = load_evaluator(evaluator_spec, eval_dir=ed)
+        return execute_evaluator(ev, ctx, params=params, source=source, as_gate=as_gate)
+
+    def selftest_evaluator(
+        self,
+        evaluator_spec: str,
+        *,
+        require_selftest: bool = False,
+    ) -> dict[str, Any]:
+        return run_evaluator_selftest(evaluator_spec, eval_dir=self.eval_dir, require_selftest=require_selftest)
+
+    def register_evaluator(self, *, source_code: str, overwrite: bool = False) -> dict[str, Any]:
+        return register_evaluator_source(source_code=source_code, eval_dir=self.eval_dir, overwrite=overwrite)
+
+    def unregister_evaluator(self, name: str) -> dict[str, Any]:
+        return unregister_toolbox_evaluator(name, eval_dir=self.eval_dir)

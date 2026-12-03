@@ -125,6 +125,13 @@ def _http_json(
             if isinstance(detail, dict) and detail.get("message")
             else (detail if isinstance(detail, str) else json.dumps(detail, ensure_ascii=False))
         )
+        if isinstance(detail, dict):
+            meta_bits = []
+            for k in ("code", "op_index", "op"):
+                if detail.get(k) is not None:
+                    meta_bits.append(f"{k}={detail[k]}")
+            if meta_bits:
+                msg = f"[{' '.join(meta_bits)}] {msg}"
         raise CliExitError(exit_code, f"HTTP {exc.code}: {msg}", detail=detail) from exc
     except urllib.error.URLError as exc:
         raise CliExitError(
@@ -301,6 +308,43 @@ def _fmt_selftest(res: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _fmt_eval_list(res: dict[str, Any]) -> str:
+    items = res.get("evaluators") or []
+    lines = [f"Evaluators ({len(items)}) | eval_dir={res.get('eval_dir')}:"]
+    for ev in items:
+        mode = "det" if ev.get("deterministic") else "advisory"
+        lines.append(f"  - {ev['name']} v{ev.get('version')} [{mode}, {ev.get('source')}]: {ev.get('description')}")
+    return "\n".join(lines)
+
+
+def _fmt_eval_result(res: dict[str, Any]) -> str:
+    prov = res.get("provenance") or {}
+    tag = "PASS" if res.get("passed") is True else ("FAIL" if res.get("passed") is False else "INFO")
+    mode = "advisory" if res.get("advisory_only") else "det"
+    lines = [
+        f"Eval [{tag}] {res.get('evaluator')} v{res.get('version')} ({mode}) | "
+        f"project={prov.get('project_id')} rev={prov.get('revision')} slm_rev={prov.get('slm_phase_revision')}",
+        f"  Summary: {res.get('summary')}",
+        f"  Metrics: {json.dumps(res.get('metrics') or {}, ensure_ascii=False)}",
+    ]
+    for f in res.get("findings") or []:
+        node_s = f" [{f['node_id']}]" if f.get("node_id") else ""
+        lines.append(f"  ! ({f.get('severity')}) {f.get('code')}{node_s}: {f.get('message')}")
+    if res.get("artifacts"):
+        lines.append(f"  Artifacts: {res['artifacts']}")
+    return "\n".join(lines)
+
+
+def _fmt_eval_selftest(res: dict[str, Any]) -> str:
+    lines = [f"Evaluator Selftest: {res.get('summary')}"]
+    for c in res.get("checks") or []:
+        tag = "PASS" if c["passed"] else "FAIL"
+        if c["passed"] and c.get("severity") == "warning":
+            tag = "WARN"
+        lines.append(f"  [{tag}] {c['name']}: {c['detail']}")
+    return "\n".join(lines)
+
+
 def _fmt_camera_compact(res: dict[str, Any], *, saved_png: str | None = None, saved_raw: str | None = None) -> str:
     if not res.get("has_beam"):
         return f"Camera ({res.get('target_node_id')}): no active beam."
@@ -395,6 +439,15 @@ def _cmd_up(args: argparse.Namespace) -> None:
 
     existing = _health_probe(api_url, timeout=1.5)
     if existing is not None:
+        if args.data_dir:
+            req_dir = str(Path(args.data_dir).expanduser().resolve())
+            cur_dir = str(Path(str(existing.get("storage_dir") or "")).expanduser().resolve())
+            if cur_dir != req_dir:
+                raise CliExitError(
+                    EXIT_HARDWARE,
+                    f"OptiLab is already running at {api_url} with different data_dir='{cur_dir}' "
+                    f"(requested '{req_dir}'). Use another --port or stop it with `optilab down --port {port}`.",
+                )
         ui_url = api_url if existing.get("ui_served") else None
         receipt = {
             "ok": True,
@@ -425,10 +478,18 @@ def _cmd_up(args: argparse.Namespace) -> None:
         if not npm_cmd:
             raise CliExitError(EXIT_ERROR, "npm not found on PATH; cannot build frontend UI.")
         if not (repo_root / "frontend" / "node_modules").is_dir():
-            r_ci = subprocess.run([npm_cmd, "--prefix", str(repo_root / "frontend"), "ci"], check=False)
+            r_ci = subprocess.run(
+                [npm_cmd, "--prefix", str(repo_root / "frontend"), "ci"],
+                check=False,
+                stdout=sys.stderr,
+            )
             if r_ci.returncode != 0:
                 raise CliExitError(EXIT_ERROR, "frontend `npm ci` failed.")
-        r_build = subprocess.run([npm_cmd, "--prefix", str(repo_root / "frontend"), "run", "build"], check=False)
+        r_build = subprocess.run(
+            [npm_cmd, "--prefix", str(repo_root / "frontend"), "run", "build"],
+            check=False,
+            stdout=sys.stderr,
+        )
         if r_build.returncode != 0:
             raise CliExitError(EXIT_ERROR, "frontend `npm run build` failed.")
 
@@ -513,9 +574,10 @@ def _cmd_up(args: argparse.Namespace) -> None:
 
     def _fmt_up(r: dict[str, Any]) -> str:
         ui_msg = f"UI: {r['ui_url']}" if r["ui_served"] else "UI: not built (run `optilab up --build-ui` or Vite dev)"
+        hint = f" | set OPTILAB_URL={r['api_url']} or pass --url" if r.get("port") != 8000 else ""
         return (
             f"OptiLab started (pid={r['pid']}) | API: {r['api_url']} | {ui_msg} | "
-            f"data_dir={r['storage_dir']} | log={r['log_file']}"
+            f"data_dir={r['storage_dir']} | log={r['log_file']}{hint}"
         )
 
     _emit(receipt, as_json=args.json, formatter=_fmt_up)
@@ -525,15 +587,33 @@ def _cmd_down(args: argparse.Namespace) -> None:
     port = int(args.port)
     sf = _state_file_for_port(port)
     if not sf.is_file():
-        raise CliExitError(EXIT_VALIDATION, f"No managed OptiLab runtime file found for port {port} ({sf}).")
+        probe = _health_probe(f"http://127.0.0.1:{port}", timeout=1.0)
+        if probe is None:
+            _emit(
+                {"ok": True, "already_stopped": True, "port": port, "pid": None},
+                as_json=args.json,
+                formatter=lambda r: f"OptiLab on port {r['port']} is already stopped.",
+            )
+            return
+        raise CliExitError(
+            EXIT_ERROR,
+            f"Unmanaged OptiLab server is listening on port {port} (no runtime file {sf}); stop it manually.",
+        )
     state = json.loads(sf.read_text(encoding="utf-8"))
     pid = int(state["pid"])
+    api_url = str(state.get("api_url") or f"http://127.0.0.1:{port}")
     stopped = False
     try:
         if os.name == "nt":
             subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], check=False, capture_output=True)
         else:
             os.kill(pid, signal.SIGTERM)
+        # Wait briefly for graceful port release so immediate `down`/`up` calls do not race
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if _health_probe(api_url, timeout=0.3) is None:
+                break
+            time.sleep(0.05)
         stopped = True
     except ProcessLookupError:
         stopped = True
@@ -641,7 +721,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     # doc
     p_doc = sub.add_parser("doc", help="Print concise offline facility contract docs", parents=[common])
-    p_doc.add_argument("topic", nargs="?", default="index", help=f"Topic: {', '.join(DOC_TOPICS)} | join")
+    p_doc.add_argument("topic", nargs="?", default="index", help=f"Topic: {', '.join(DOC_TOPICS)} | join | topics")
 
     # up / down / doctor
     p_up = sub.add_parser("up", help="Start OptiLab server in background and wait until healthy", parents=[common])
@@ -668,6 +748,19 @@ def _build_parser() -> argparse.ArgumentParser:
     p_reg = sub.add_parser("registry", help="List supported optical component kinds, ports, and bounds", parents=[common])
     p_reg.add_argument("--kind", default=None, help="Filter by component kind")
 
+    # show (O3 read-open drill-down)
+    p_show = sub.add_parser("show", help="Read-only lossless drill-down into raw nodes, constraints, beam, solve, or project", parents=[common])
+    show_sub = p_show.add_subparsers(dest="show_cmd", required=True)
+    p_snode = show_sub.add_parser("node", help="Inspect full raw node JSON (pose in rad, params, error_spec, phase_layers)", parents=[common])
+    p_snode.add_argument("node_id")
+    p_scons = show_sub.add_parser("constraint", help="Inspect full raw constraint JSON", parents=[common])
+    p_scons.add_argument("constraint_id")
+    show_sub.add_parser("beam", help="Inspect full per-component Gaussian beam table, segments, and escaped rays", parents=[common])
+    show_sub.add_parser("solve", help="Inspect full SE(3)/SVD constraint solver report", parents=[common])
+    p_sproj = show_sub.add_parser("project", help="Inspect or export full raw session snapshot JSON", parents=[common])
+    p_sproj.add_argument("--out", default=None, help="Write full snapshot JSON to file instead of stdout")
+    show_sub.add_parser("hardware", help="Inspect full hardware bridge status and calibration metadata", parents=[common])
+
     # project
     p_proj = sub.add_parser("project", help="Manage saved optical bench projects", parents=[common])
     proj_sub = p_proj.add_subparsers(dest="project_cmd", required=True)
@@ -687,6 +780,7 @@ def _build_parser() -> argparse.ArgumentParser:
     # stage / undo / redo
     p_stage = sub.add_parser("stage", help="Switch Lightroom workflow stage (design|align|live)", parents=[common])
     p_stage.add_argument("stage", choices=("design", "align", "live"))
+    p_stage.add_argument("--expected-revision", type=int, default=None, help="Optimistic concurrency lock")
     sub.add_parser("undo", help="Undo last bench mutation", parents=[common])
     sub.add_parser("redo", help="Redo undone bench mutation", parents=[common])
 
@@ -709,6 +803,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_stol = sim_sub.add_parser("tolerance", help="Run Phase A Tornado + Monte Carlo tolerance analysis", parents=[common])
     p_stol.add_argument("--trials", type=int, default=200)
     p_stol.add_argument("--seed", type=int, default=42)
+    p_stol.add_argument("--out", default=None, help="Write full tolerance payload (incl. scatter samples) to file")
     p_scam = sim_sub.add_parser("camera", help="Simulate camera frame (metrics to stdout, image to --out)", parents=[common])
     p_scam.add_argument("--engine", choices=("gaussian", "diffraction"), default="gaussian")
     p_scam.add_argument("--view-mode", choices=("auto_roi", "full_sensor", "pixel_1to1", "custom_fov", "woi"), default="auto_roi")
@@ -728,6 +823,26 @@ def _build_parser() -> argparse.ArgumentParser:
     p_tri.add_argument("action", nargs="?", choices=("report", "compensate"), default="report")
     p_tri.add_argument("--slm", default=None, help="SLM node_id (for compensate)")
     p_tri.add_argument("--target", default=None, help="Target node_id")
+    p_tri.add_argument("--expected-revision", type=int, default=None, help="Optimistic concurrency lock (for compensate)")
+
+    # eval (C_toolbox pluggable read-only evaluators, T1-T4)
+    p_eval = sub.add_parser("eval", help="Pluggable read-only evaluator toolbox (list, run, selftest, register, unregister)", parents=[common])
+    eval_sub = p_eval.add_subparsers(dest="eval_cmd", required=True)
+    eval_sub.add_parser("list", help="List built-in and registered pluggable evaluators", parents=[common])
+    p_erun = eval_sub.add_parser("run", help="Run a read-only evaluator against active bench snapshot", parents=[common])
+    p_erun.add_argument("evaluator", help="Built-in name, registered name, `.py` file path, or `module:attr`")
+    p_erun.add_argument("--params", default=None, help="JSON object of evaluator parameters")
+    p_erun.add_argument("--gate", action="store_true", help="Exit 2 if passed is not True (rejects non-deterministic evaluators)")
+    p_erun.add_argument("--out", default=None, help="Save full JSON evaluation envelope to file")
+    p_est = eval_sub.add_parser("selftest", help="Verify evaluator read-only isolation, schema, and determinism", parents=[common])
+    p_est.add_argument("evaluator", help="Evaluator name, `.py` file path, or `module:attr`")
+    p_est.add_argument("--require-selftest", action="store_true", help="Fail if custom selftest_fn is missing")
+    p_est.add_argument("--remote", action="store_true", help="Run selftest on the running OptiLab server")
+    p_ereg = eval_sub.add_parser("register", help="Selftest and install a custom `.py` evaluator into project toolbox", parents=[common])
+    p_ereg.add_argument("file", help="Path to Python evaluator file exposing `EVALUATOR` or `get_evaluator()`")
+    p_ereg.add_argument("--overwrite", action="store_true", help="Overwrite an existing registered evaluator")
+    p_eunreg = eval_sub.add_parser("unregister", help="Remove a registered evaluator from project toolbox", parents=[common])
+    p_eunreg.add_argument("name", help="Registered evaluator name")
 
     # escalate
     p_esc = sub.add_parser("escalate", help="Manage human-in-the-loop physical adjustment banner", parents=[common])
@@ -847,13 +962,18 @@ def _dispatch(args: argparse.Namespace) -> None:
 
     if cmd == "doc":
         topic = args.topic.strip().lower()
+        if topic == "topics":
+            _emit({"topics": list(DOC_TOPICS)}, as_json=as_json, formatter=lambda r: "\n".join(r["topics"]))
+            return
         if topic == "join":
-            print(render_join_markdown())
+            content = render_join_markdown()
+            _emit({"topic": "join", "content": content}, as_json=as_json, formatter=lambda r: r["content"])
             return
         try:
-            print(get_topic_doc(topic))
+            content = get_topic_doc(topic)
         except KeyError as exc:
             raise CliExitError(EXIT_VALIDATION, str(exc)) from exc
+        _emit({"topic": topic, "content": content}, as_json=as_json, formatter=lambda r: r["content"])
         return
 
     if cmd == "up":
@@ -894,6 +1014,68 @@ def _dispatch(args: argparse.Namespace) -> None:
 
         _emit(payload, as_json=as_json, formatter=_fmt_reg)
         return
+
+    if cmd == "show":
+        scmd = args.show_cmd
+        snap = _http_json(base_url, "GET", "/api/v1/session", timeout=timeout)
+        proj = snap.get("project") or {}
+        prov = {
+            "project_id": snap.get("project_id"),
+            "revision": snap.get("revision"),
+            "workflow_stage": proj.get("workflow_stage"),
+        }
+        if scmd == "node":
+            node = next((n for n in (proj.get("nodes") or []) if n.get("id") == args.node_id), None)
+            if node is None:
+                raise CliExitError(EXIT_VALIDATION, f"Unknown node_id '{args.node_id}'.")
+            g_reports = (snap.get("gaussian_result") or {}).get("component_reports") or []
+            beam_rep = next((r for r in g_reports if r.get("node_id") == args.node_id), None)
+            _emit({"provenance": prov, "node": node, "beam_report": beam_rep}, as_json=True)
+            return
+        if scmd == "constraint":
+            cons = next((c for c in (proj.get("constraints") or []) if c.get("id") == args.constraint_id), None)
+            if cons is None:
+                raise CliExitError(EXIT_VALIDATION, f"Unknown constraint_id '{args.constraint_id}'.")
+            _emit({"provenance": prov, "constraint": cons}, as_json=True)
+            return
+        if scmd == "beam":
+            gauss = snap.get("gaussian_result") or {}
+            payload = {
+                "provenance": prov,
+                "segments": snap.get("segments") or [],
+                "escaped_rays": snap.get("escaped_rays") or [],
+                "component_reports": gauss.get("component_reports") or [],
+                "warnings": gauss.get("warnings") or [],
+            }
+            _emit(payload, as_json=True)
+            return
+        if scmd == "solve":
+            _emit({"provenance": prov, "solve_report": snap.get("solve_report")}, as_json=True)
+            return
+        if scmd == "hardware":
+            _emit({"provenance": prov, "hardware_status": snap.get("hardware_status")}, as_json=True)
+            return
+        if scmd == "project":
+            if args.out:
+                out_p = Path(args.out).expanduser()
+                out_p.parent.mkdir(parents=True, exist_ok=True)
+                raw_json = json.dumps(snap, ensure_ascii=False, indent=2)
+                out_p.write_text(raw_json, encoding="utf-8")
+                receipt = {
+                    "ok": True,
+                    "project_id": snap.get("project_id"),
+                    "revision": snap.get("revision"),
+                    "path": str(out_p.resolve()),
+                    "bytes": len(raw_json.encode("utf-8")),
+                }
+                _emit(
+                    receipt,
+                    as_json=as_json,
+                    formatter=lambda r: f"Exported snapshot {r['project_id']} rev={r['revision']} -> {r['path']} ({r['bytes']} bytes)",
+                )
+            else:
+                _emit(snap, as_json=True)
+            return
 
     if cmd == "project":
         pcmd = args.project_cmd
@@ -947,8 +1129,28 @@ def _dispatch(args: argparse.Namespace) -> None:
         return
 
     if cmd == "stage":
-        snap = _http_json(base_url, "PATCH", "/api/v1/session/stage", payload={"stage": args.stage}, timeout=timeout)
-        summary = {"project_id": snap.get("project_id"), "revision": snap.get("revision"), "workflow_stage": args.stage}
+        if args.expected_revision is not None:
+            res = _http_json(
+                base_url,
+                "POST",
+                "/api/v1/session/apply",
+                payload={
+                    "ops": [{"op": "set_stage", "stage": args.stage}],
+                    "dry_run": False,
+                    "expected_revision": args.expected_revision,
+                    "include_snapshot": False,
+                },
+                timeout=timeout,
+            )
+            dig = res.get("digest") or {}
+            summary = {
+                "project_id": dig.get("project_id"),
+                "revision": res.get("revision"),
+                "workflow_stage": args.stage,
+            }
+        else:
+            snap = _http_json(base_url, "PATCH", "/api/v1/session/stage", payload={"stage": args.stage}, timeout=timeout)
+            summary = {"project_id": snap.get("project_id"), "revision": snap.get("revision"), "workflow_stage": args.stage}
         _emit(summary, as_json=as_json, formatter=lambda r: f"Stage switched to '{r['workflow_stage']}' (rev={r['revision']}).")
         return
 
@@ -966,7 +1168,10 @@ def _dispatch(args: argparse.Namespace) -> None:
 
     if cmd == "apply":
         if args.file:
-            raw_text = Path(args.file).read_text(encoding="utf-8")
+            try:
+                raw_text = Path(args.file).read_text(encoding="utf-8")
+            except OSError as exc:
+                raise CliExitError(EXIT_VALIDATION, f"Cannot read transaction file '{args.file}': {exc}") from exc
         elif args.stdin:
             raw_text = sys.stdin.read()
         else:
@@ -991,7 +1196,11 @@ def _dispatch(args: argparse.Namespace) -> None:
 
         def _fmt_apply(r: dict[str, Any]) -> str:
             mode = "DRY-RUN (no state mutated)" if r.get("dry_run") else f"COMMITTED rev {r.get('base_revision')} -> {r.get('revision')}"
-            return f"{mode} | ops={r.get('ops_count')}\n" + _fmt_digest(r.get("digest") or {})
+            parts = [f"{mode} | ops={r.get('ops_count')}"]
+            if r.get("diff"):
+                parts.append(_fmt_diff(r["diff"]))
+            parts.append(_fmt_digest(r.get("digest") or {}))
+            return "\n".join(parts)
 
         _emit(res, as_json=as_json, formatter=_fmt_apply)
         return
@@ -1006,16 +1215,24 @@ def _dispatch(args: argparse.Namespace) -> None:
             res = _http_json(
                 base_url, "GET", "/api/v1/session/tolerance", query={"num_trials": args.trials, "seed": args.seed}, timeout=timeout
             )
-            if not as_json:
-                # Omit dense scatter samples for compact text output
+            saved_out = None
+            if args.out:
+                out_p = Path(args.out).expanduser()
+                out_p.parent.mkdir(parents=True, exist_ok=True)
+                out_p.write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
+                saved_out = str(out_p.resolve())
+            if not as_json or saved_out is not None:
+                # Omit dense scatter samples for compact output
                 mc = dict(res.get("monte_carlo") or {})
                 mc.pop("samples", None)
-                compact = {
+                compact: dict[str, Any] = {
                     "has_beam": res.get("has_beam"),
                     "target_node_id": res.get("target_node_id"),
                     "monte_carlo": mc,
                     "top_tornado": (res.get("tornado") or [])[:5],
                 }
+                if saved_out is not None:
+                    compact["saved_json"] = saved_out
                 _emit(compact, as_json=True)
             else:
                 _emit(res, as_json=True)
@@ -1065,23 +1282,130 @@ def _dispatch(args: argparse.Namespace) -> None:
 
     if cmd == "triage":
         if args.action == "compensate":
-            snap = _http_json(
-                base_url,
-                "POST",
-                "/api/v1/session/triage/compensate",
-                payload={"slm_node_id": args.slm, "target_node_id": args.target},
-                timeout=timeout,
-            )
-            res = {
-                "applied": True,
-                "revision": snap.get("revision"),
-                "triage": snap.get("triage_report"),
-            }
+            if args.expected_revision is not None:
+                tx_res = _http_json(
+                    base_url,
+                    "POST",
+                    "/api/v1/session/apply",
+                    payload={
+                        "ops": [
+                            {
+                                "op": "apply_slm_compensation",
+                                "slm_node_id": args.slm,
+                                "target_node_id": args.target,
+                            }
+                        ],
+                        "dry_run": False,
+                        "expected_revision": args.expected_revision,
+                        "include_snapshot": False,
+                    },
+                    timeout=timeout,
+                )
+                res = {
+                    "applied": True,
+                    "revision": tx_res.get("revision"),
+                    "triage": (tx_res.get("digest") or {}).get("triage"),
+                }
+            else:
+                snap = _http_json(
+                    base_url,
+                    "POST",
+                    "/api/v1/session/triage/compensate",
+                    payload={"slm_node_id": args.slm, "target_node_id": args.target},
+                    timeout=timeout,
+                )
+                res = {
+                    "applied": True,
+                    "revision": snap.get("revision"),
+                    "triage": snap.get("triage_report"),
+                }
             _emit(res, as_json=True)
         else:
             res = _http_json(base_url, "GET", "/api/v1/session/triage", query={"target_node_id": args.target}, timeout=timeout)
             _emit(res, as_json=True)
         return
+
+    if cmd == "eval":
+        ecmd = args.eval_cmd
+        if ecmd == "list":
+            res = _http_json(base_url, "GET", "/api/v1/evals", timeout=timeout)
+            _emit(res, as_json=as_json, formatter=_fmt_eval_list)
+            return
+        if ecmd == "run":
+            params = _parse_json_arg(args.params, flag="--params") or {}
+            if not isinstance(params, dict):
+                raise CliExitError(EXIT_VALIDATION, "--params must be a JSON object.")
+            res = _http_json(
+                base_url,
+                "POST",
+                "/api/v1/evals/run",
+                payload={"evaluator": args.evaluator, "params": params, "as_gate": bool(args.gate)},
+                timeout=timeout,
+            )
+            if args.out:
+                out_p = Path(args.out).expanduser()
+                out_p.parent.mkdir(parents=True, exist_ok=True)
+                out_p.write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
+                res = dict(res, saved_json=str(out_p.resolve()))
+            _emit(res, as_json=as_json, formatter=_fmt_eval_result)
+            if args.gate and res.get("passed") is not True:
+                raise CliExitError(
+                    EXIT_VALIDATION,
+                    f"Evaluator gate '{res.get('evaluator')}' failed: {res.get('summary')}",
+                    detail=res,
+                )
+            return
+        if ecmd == "selftest":
+            if args.remote:
+                res = _http_json(
+                    base_url,
+                    "POST",
+                    "/api/v1/evals/selftest",
+                    payload={"evaluator": args.evaluator, "require_selftest": bool(args.require_selftest)},
+                    timeout=timeout,
+                )
+            else:
+                from optilab.evals import resolve_eval_dir, selftest_evaluator
+
+                res = selftest_evaluator(
+                    args.evaluator,
+                    eval_dir=resolve_eval_dir(),
+                    require_selftest=bool(args.require_selftest),
+                )
+            _emit(res, as_json=as_json, formatter=_fmt_eval_selftest)
+            if not res.get("ok"):
+                raise CliExitError(EXIT_VALIDATION, res.get("summary", "Evaluator selftest failed."), detail=res)
+            return
+        if ecmd == "register":
+            try:
+                src = Path(args.file).expanduser().read_text(encoding="utf-8")
+            except OSError as exc:
+                raise CliExitError(EXIT_VALIDATION, f"Cannot read evaluator file '{args.file}': {exc}") from exc
+            res = _http_json(
+                base_url,
+                "POST",
+                "/api/v1/evals/register",
+                payload={"source_code": src, "overwrite": bool(args.overwrite)},
+                timeout=timeout,
+            )
+            _emit(
+                res,
+                as_json=as_json,
+                formatter=lambda r: (
+                    f"Registered evaluator '{r['evaluator']['name']}' v{r['evaluator']['version']} "
+                    f"({r['path']}) | {r['selftest']['summary']}"
+                ),
+            )
+            return
+        if ecmd == "unregister":
+            res = _http_json(
+                base_url,
+                "DELETE",
+                f"/api/v1/evals/{urllib.parse.quote(args.name)}",
+                timeout=timeout,
+            )
+            _emit(res, as_json=as_json, formatter=lambda r: f"Unregistered evaluator '{r['name']}'.")
+            return
 
     if cmd == "escalate":
         ecmd = args.esc_cmd
@@ -1099,8 +1423,16 @@ def _dispatch(args: argparse.Namespace) -> None:
                 },
                 timeout=timeout,
             )
-            esc = snap.get("human_escalation")
-            _emit(esc, as_json=as_json, formatter=lambda e: f"Escalation raised [{e.get('severity')}]: {e.get('title')} — {e.get('knob_instruction')}")
+            esc = dict(snap.get("human_escalation") or {})
+            esc["revision"] = snap.get("revision")
+            _emit(
+                esc,
+                as_json=as_json,
+                formatter=lambda e: (
+                    f"Escalation raised [{e.get('severity')}] (rev={e.get('revision')}): "
+                    f"{e.get('title')} — {e.get('knob_instruction')}"
+                ),
+            )
             return
         if ecmd == "clear":
             snap = _http_json(base_url, "DELETE", "/api/v1/session/escalation", timeout=timeout)
@@ -1136,7 +1468,9 @@ def _dispatch(args: argparse.Namespace) -> None:
                 "camera_driver_kwargs": _parse_json_arg(args.camera_kwargs, flag="--camera-kwargs"),
             }
             snap = _http_json(base_url, "POST", "/api/v1/hardware/config", payload=payload, timeout=timeout)
-            _emit(snap.get("hardware_status"), as_json=True)
+            hw_out = dict(snap.get("hardware_status") or {})
+            hw_out["revision"] = snap.get("revision")
+            _emit(hw_out, as_json=True)
             return
         if hcmd == "selftest":
             slm_kw = _parse_json_arg(args.slm_kwargs, flag="--slm-kwargs")

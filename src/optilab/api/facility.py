@@ -438,9 +438,13 @@ def compute_project_diff(
             if on.get(sk) != nn.get(sk):
                 delta[sk] = {"before": on.get(sk), "after": nn.get(sk)}
         if (on.get("phase_layers") or []) != (nn.get("phase_layers") or []):
+            old_layers = on.get("phase_layers") or []
+            new_layers = nn.get("phase_layers") or []
             delta["phase_layers"] = {
-                "before_count": len(on.get("phase_layers") or []),
-                "after_count": len(nn.get("phase_layers") or []),
+                "before_count": len(old_layers),
+                "after_count": len(new_layers),
+                "before_ids": [str(l.get("id", "")) for l in old_layers],
+                "after_ids": [str(l.get("id", "")) for l in new_layers],
             }
         if delta:
             modified_nodes.append({"id": nid, "kind": nn.get("kind"), "changes": delta})

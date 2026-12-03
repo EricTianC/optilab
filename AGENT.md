@@ -36,6 +36,7 @@ Check prerequisites: Python 3.12+, `uv`, Node.js 22+, `npm`. Run from the repo r
   ```
 
 On success, hand the printed `ui_url` (default `http://127.0.0.1:8000`) to the human immediately.
+When using a custom `--port`, set `export OPTILAB_URL=http://127.0.0.1:<PORT>` (or pass `--url` to any command).
 To stop later: `optilab down --port <PORT>`. For frontend hot-reload dev mode, see `README.md`.
 
 ---
@@ -48,6 +49,7 @@ optilab doc design      # CAD ports, SE(3)/SVD DoF, atomic transaction loop
 optilab doc align       # Frozen geometry, error_spec, 4-tier triage, escalation
 optilab doc hardware    # Windows/Linux local_driver vs external_stream, hw selftest, worker
 optilab doc ir          # Exact `optilab apply` transaction op grammar
+optilab doc eval        # Pluggable read-only evaluator toolbox (`eval list/run/selftest/register`)
 optilab doc exit-codes  # Semantic CLI exit codes (0/1/2/3/4/5)
 ```
 
@@ -55,10 +57,11 @@ optilab doc exit-codes  # Semantic CLI exit codes (0/1/2/3/4/5)
 
 ## 3. Core Collaboration Loop (Shared With Human Browser UI)
 
-1. **Observe compact state** (never dump full snapshots unless needed):
+1. **Observe compact state & drill down losslessly when needed**:
    ```bash
    optilab digest                        # compact stage-aware summary + revision + warnings
    optilab diff --since <REV>            # exact changes made since <REV> (e.g. human UI drags)
+   optilab show node <ID>                # lossless raw drill-down (node|constraint|beam|solve|project|hardware)
    ```
 2. **Propose, pre-validate (`--dry-run`), and commit atomically**:
    ```bash
@@ -66,11 +69,14 @@ optilab doc exit-codes  # Semantic CLI exit codes (0/1/2/3/4/5)
    optilab apply --file plan.json --dry-run
    optilab apply --file plan.json --expected-revision <REV>
    ```
-3. **Evaluate physics (metrics to stdout, images to files)**:
+3. **Evaluate physics & pluggable checks (metrics to stdout, images/data to files)**:
    ```bash
    optilab sim merit
-   optilab sim tolerance --trials 200
+   optilab sim tolerance --trials 200 --out ./tol.json
    optilab sim camera --engine diffraction --out ./cam.png
+   optilab eval list
+   optilab eval run bench_integrity --gate
+   optilab eval selftest ./my_eval.py && optilab eval register ./my_eval.py
    ```
 4. **Escalate physical actions to the human**:
    When `optilab triage` reports `human_must_adjust` or `optilab hw auto-expose` exits `3` (`SaturationError`), raise a UI banner instead of optimizing on clipped/invalid physics:

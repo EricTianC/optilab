@@ -518,3 +518,337 @@ def test_cli_end_to_end_lifecycle_and_exit_codes(
     finally:
         agent_cli.main(["down", "--port", str(port), "--json"])
         capsys.readouterr()
+
+
+def test_eval_toolbox_contract_t1_to_t4(isolated_client: TestClient, tmp_path: Path) -> None:
+    client = isolated_client
+    rev0 = client.get("/api/v1/session/digest").json()["revision"]
+
+    # List & selftest all 4 built-in deterministic evaluators
+    r_list = client.get("/api/v1/evals")
+    assert r_list.status_code == 200
+    names = {e["name"] for e in r_list.json()["evaluators"]}
+    assert {"bench_integrity", "beam_merit", "alignment_readiness", "spot_array_uniformity"} <= names
+
+    for ev_name in ("bench_integrity", "beam_merit", "alignment_readiness", "spot_array_uniformity"):
+        r_st = client.post("/api/v1/evals/selftest", json={"evaluator": ev_name, "require_selftest": True})
+        assert r_st.status_code == 200
+        assert r_st.json()["ok"] is True, r_st.json()
+
+        r_run = client.post("/api/v1/evals/run", json={"evaluator": ev_name, "params": {}, "as_gate": True})
+        assert r_run.status_code == 200
+        env = r_run.json()
+        assert env["evaluator"] == ev_name
+        assert env["deterministic"] is True
+        assert env["advisory_only"] is False
+        assert env["provenance"]["revision"] == rev0
+        assert isinstance(env["metrics"], dict)
+
+    # T1: Running evaluators never mutates session revision
+    assert client.get("/api/v1/session/digest").json()["revision"] == rev0
+
+    # T1 negative: mutating evaluator rejected by selftest & register
+    mutating_code = """
+from optilab.evals import EvalContext, Evaluator
+
+def evaluate(ctx: EvalContext, params: dict) -> dict:
+    ctx.project["name"] = "corrupted"
+    return {"passed": True, "summary": "mutated", "metrics": {"x": 1}, "findings": [], "artifacts": []}
+
+def selftest() -> None:
+    assert evaluate(EvalContext.make_fixture(), {})["passed"] is True
+
+EVALUATOR = Evaluator(
+    name="bad_mutator",
+    version="0.1.0",
+    description="Mutates context",
+    deterministic=True,
+    evaluate_fn=evaluate,
+    selftest_fn=selftest,
+)
+"""
+    r_bad_mut = client.post("/api/v1/evals/register", json={"source_code": mutating_code})
+    assert r_bad_mut.status_code == 400
+    assert "selftest" in r_bad_mut.json()["detail"].lower()
+
+    # T3 negative: non-deterministic evaluator lying as deterministic=True rejected
+    flaky_code = """
+from optilab.evals import EvalContext, Evaluator
+
+_COUNT = 0
+def evaluate(ctx: EvalContext, params: dict) -> dict:
+    global _COUNT
+    _COUNT += 1
+    return {"passed": True, "summary": "flaky", "metrics": {"call": _COUNT}, "findings": [], "artifacts": []}
+
+def selftest() -> None:
+    assert evaluate(EvalContext.make_fixture(), {})["passed"] is True
+
+EVALUATOR = Evaluator(
+    name="flaky_liar",
+    version="0.1.0",
+    description="Claims deterministic but changes across calls",
+    deterministic=True,
+    evaluate_fn=evaluate,
+    selftest_fn=selftest,
+)
+"""
+    r_bad_flaky = client.post("/api/v1/evals/register", json={"source_code": flaky_code})
+    assert r_bad_flaky.status_code == 400
+
+    # T3 positive/negative: advisory evaluator (deterministic=False) registers & runs, but blocked from as_gate=True
+    advisory_code = """
+from optilab.evals import EvalContext, Evaluator
+
+def evaluate(ctx: EvalContext, params: dict) -> dict:
+    return {"passed": True, "summary": "advisory note", "metrics": {"nodes": len(ctx.project["nodes"])}, "findings": [], "artifacts": []}
+
+def selftest() -> None:
+    assert evaluate(EvalContext.make_fixture(), {})["passed"] is True
+
+EVALUATOR = Evaluator(
+    name="advisory_review",
+    version="0.1.0",
+    description="Non-deterministic advisory evaluator",
+    deterministic=False,
+    evaluate_fn=evaluate,
+    selftest_fn=selftest,
+)
+"""
+    r_adv_reg = client.post("/api/v1/evals/register", json={"source_code": advisory_code})
+    assert r_adv_reg.status_code == 200
+    r_adv_run = client.post("/api/v1/evals/run", json={"evaluator": "advisory_review", "as_gate": False})
+    assert r_adv_run.status_code == 200
+    assert r_adv_run.json()["advisory_only"] is True
+    r_adv_gate = client.post("/api/v1/evals/run", json={"evaluator": "advisory_review", "as_gate": True})
+    assert r_adv_gate.status_code == 400
+    assert "advisory" in r_adv_gate.json()["detail"].lower()
+
+    # T4 ratchet: custom deterministic evaluator registers, runs via REST + MCP, and unregisters cleanly
+    good_code = """
+from optilab.evals import EvalContext, Evaluator
+
+def evaluate(ctx: EvalContext, params: dict) -> dict:
+    lenses = [n for n in ctx.project.get("nodes", []) if n.get("kind") == "lens"]
+    min_lenses = int(params.get("min_lenses", 1))
+    passed = len(lenses) >= min_lenses
+    return {
+        "passed": passed,
+        "summary": f"Found {len(lenses)} lens(es)",
+        "metrics": {"lens_count": len(lenses)},
+        "findings": [],
+        "artifacts": [],
+    }
+
+def selftest() -> None:
+    res = evaluate(EvalContext.make_fixture(), {"min_lenses": 1})
+    assert res["passed"] is True
+
+EVALUATOR = Evaluator(
+    name="lens_count_check",
+    version="0.1.0",
+    description="Verify minimum number of lenses on bench",
+    deterministic=True,
+    evaluate_fn=evaluate,
+    selftest_fn=selftest,
+)
+"""
+    r_reg = client.post("/api/v1/evals/register", json={"source_code": good_code})
+    assert r_reg.status_code == 200
+    assert r_reg.json()["evaluator"]["name"] == "lens_count_check"
+
+    r_mcp = client.post(
+        "/api/v1/mcp",
+        json={
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": {"name": "run_evaluator", "arguments": {"evaluator": "lens_count_check", "as_gate": True}},
+        },
+    )
+    assert r_mcp.status_code == 200
+    mcp_res = json.loads(r_mcp.json()["result"]["content"][0]["text"])
+    assert mcp_res["passed"] is True
+    assert mcp_res["metrics"]["lens_count"] >= 1
+
+    # Refuses unregistering built-in, succeeds unregistering custom
+    assert client.delete("/api/v1/evals/bench_integrity").status_code == 400
+    assert client.delete("/api/v1/evals/lens_count_check").status_code == 200
+    assert client.delete("/api/v1/evals/advisory_review").status_code == 200
+
+
+def test_contract_v01_cli_show_occ_provenance_and_eval(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # O5: doc --json & topics
+    assert agent_cli.main(["doc", "topics", "--json"]) == agent_cli.EXIT_OK
+    assert "eval" in json.loads(capsys.readouterr().out)["topics"]
+    assert agent_cli.main(["doc", "eval", "--json"]) == agent_cli.EXIT_OK
+    assert "C_toolbox" in json.loads(capsys.readouterr().out)["content"]
+
+    # G2: missing --file returns clean EXIT_VALIDATION (2)
+    assert agent_cli.main(["apply", "--file", str(tmp_path / "missing.json"), "--json"]) == agent_cli.EXIT_VALIDATION
+    capsys.readouterr()
+
+    port = _free_tcp_port()
+    base_url = f"http://127.0.0.1:{port}"
+    data_dir = tmp_path / "v01_data"
+    other_dir = tmp_path / "other_data"
+    try:
+        assert (
+            agent_cli.main(["up", "--port", str(port), "--data-dir", str(data_dir), "--no-ui", "--cpu", "--json"])
+            == agent_cli.EXIT_OK
+        )
+        capsys.readouterr()
+
+        # D3 silent-corruption guard: `up --data-dir <other>` on same port fails cleanly
+        assert (
+            agent_cli.main(["up", "--port", str(port), "--data-dir", str(other_dir), "--no-ui", "--cpu", "--json"])
+            == agent_cli.EXIT_HARDWARE
+        )
+        capsys.readouterr()
+
+        assert agent_cli.main(["digest", "--url", base_url, "--json"]) == agent_cli.EXIT_OK
+        dig = json.loads(capsys.readouterr().out)
+        rev1 = dig["revision"]
+
+        # O3: read-open lossless drill-down (`show`)
+        assert agent_cli.main(["show", "node", "lens1", "--url", base_url, "--json"]) == agent_cli.EXIT_OK
+        node_show = json.loads(capsys.readouterr().out)
+        assert node_show["node"]["id"] == "lens1"
+        assert "rx" in node_show["node"]["pose"]
+        assert node_show["beam_report"] is not None
+
+        assert agent_cli.main(["show", "node", "does_not_exist", "--url", base_url, "--json"]) == agent_cli.EXIT_VALIDATION
+        capsys.readouterr()
+
+        assert agent_cli.main(["show", "beam", "--url", base_url, "--json"]) == agent_cli.EXIT_OK
+        assert len(json.loads(capsys.readouterr().out)["component_reports"]) >= 2
+
+        snap_file = tmp_path / "snapshot.json"
+        assert agent_cli.main(["show", "project", "--out", str(snap_file), "--url", base_url, "--json"]) == agent_cli.EXIT_OK
+        snap_rcpt = json.loads(capsys.readouterr().out)
+        assert snap_file.is_file() and snap_rcpt["revision"] == rev1
+
+        # W2: apply --dry-run includes diff blast radius
+        assert (
+            agent_cli.main(
+                [
+                    "apply",
+                    "--url",
+                    base_url,
+                    "--ops",
+                    '[{"op":"patch_node","node_id":"lens1","params":{"focal_length_mm":140}}]',
+                    "--dry-run",
+                    "--expected-revision",
+                    str(rev1),
+                    "--json",
+                ]
+            )
+            == agent_cli.EXIT_OK
+        )
+        dry_res = json.loads(capsys.readouterr().out)
+        assert dry_res["diff"]["nodes_modified"][0]["id"] == "lens1"
+
+        # W3: OCC on `stage`
+        assert agent_cli.main(["stage", "align", "--expected-revision", str(rev1 + 99), "--url", base_url, "--json"]) == agent_cli.EXIT_CONFLICT
+        capsys.readouterr()
+        assert agent_cli.main(["stage", "align", "--expected-revision", str(rev1), "--url", base_url, "--json"]) == agent_cli.EXIT_OK
+        rev2 = json.loads(capsys.readouterr().out)["revision"]
+        assert rev2 == rev1 + 1
+
+        # O4: camera provenance + tolerance --out + spot_array_uniformity on saved PNG
+        cam_png = tmp_path / "cam_prov.png"
+        assert agent_cli.main(["sim", "camera", "--out", str(cam_png), "--url", base_url, "--json"]) == agent_cli.EXIT_OK
+        cam_out = json.loads(capsys.readouterr().out)
+        assert cam_out["provenance"]["revision"] == rev2
+        assert cam_png.is_file()
+
+        tol_json = tmp_path / "tol.json"
+        assert (
+            agent_cli.main(["sim", "tolerance", "--trials", "15", "--out", str(tol_json), "--url", base_url, "--json"])
+            == agent_cli.EXIT_OK
+        )
+        tol_out = json.loads(capsys.readouterr().out)
+        assert tol_json.is_file() and tol_out["saved_json"] == str(tol_json.resolve())
+        assert "samples" not in (tol_out.get("monte_carlo") or {})
+
+        # C_toolbox CLI: eval list / run / gate / register / unregister
+        assert agent_cli.main(["eval", "list", "--url", base_url, "--json"]) == agent_cli.EXIT_OK
+        assert len(json.loads(capsys.readouterr().out)["evaluators"]) >= 4
+
+        assert (
+            agent_cli.main(
+                [
+                    "eval",
+                    "run",
+                    "spot_array_uniformity",
+                    "--params",
+                    json.dumps({"image_path": str(cam_png), "allow_saturation": True}),
+                    "--gate",
+                    "--url",
+                    base_url,
+                    "--json",
+                ]
+            )
+            == agent_cli.EXIT_OK
+        )
+        ev_img = json.loads(capsys.readouterr().out)
+        assert ev_img["metrics"]["source"] == "file"
+        assert ev_img["provenance"]["revision"] == rev2
+
+        # Failing threshold with --gate exits EXIT_VALIDATION (2)
+        assert (
+            agent_cli.main(
+                [
+                    "eval",
+                    "run",
+                    "beam_merit",
+                    "--params",
+                    '{"max_spot_radius_mm": 0.00001}',
+                    "--gate",
+                    "--url",
+                    base_url,
+                    "--json",
+                ]
+            )
+            == agent_cli.EXIT_VALIDATION
+        )
+        capsys.readouterr()
+
+        # Register custom evaluator from disk via CLI ratchet
+        custom_py = tmp_path / "my_eval.py"
+        custom_py.write_text(
+            """from optilab.evals import EvalContext, Evaluator
+
+def evaluate(ctx: EvalContext, params: dict) -> dict:
+    return {"passed": True, "summary": "ok", "metrics": {"n": len(ctx.project["nodes"])}, "findings": [], "artifacts": []}
+
+def selftest() -> None:
+    assert evaluate(EvalContext.make_fixture(), {})["passed"] is True
+
+EVALUATOR = Evaluator(
+    name="cli_ratchet_eval",
+    version="0.1.0",
+    description="CLI registered test evaluator",
+    deterministic=True,
+    evaluate_fn=evaluate,
+    selftest_fn=selftest,
+)
+""",
+            encoding="utf-8",
+        )
+        assert agent_cli.main(["eval", "selftest", str(custom_py), "--require-selftest", "--json"]) == agent_cli.EXIT_OK
+        capsys.readouterr()
+        assert agent_cli.main(["eval", "register", str(custom_py), "--url", base_url, "--json"]) == agent_cli.EXIT_OK
+        capsys.readouterr()
+        assert agent_cli.main(["eval", "run", "cli_ratchet_eval", "--gate", "--url", base_url, "--json"]) == agent_cli.EXIT_OK
+        assert json.loads(capsys.readouterr().out)["metrics"]["n"] >= 1
+        assert agent_cli.main(["eval", "unregister", "cli_ratchet_eval", "--url", base_url, "--json"]) == agent_cli.EXIT_OK
+        capsys.readouterr()
+    finally:
+        # D3: idempotent `down` (first stops, second succeeds with already_stopped=True)
+        assert agent_cli.main(["down", "--port", str(port), "--json"]) == agent_cli.EXIT_OK
+        capsys.readouterr()
+        assert agent_cli.main(["down", "--port", str(port), "--json"]) == agent_cli.EXIT_OK
+        assert json.loads(capsys.readouterr().out)["already_stopped"] is True
